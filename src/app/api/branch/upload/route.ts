@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { canAccessBranchPortal, getValidSession } from "@/lib/auth/session";
 import { getActiveBranchBook } from "@/lib/branch/register";
+import { buildAuditAttachmentTarget } from "@/lib/storage/naming";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { EntryAttachment } from "@/types/database";
 
@@ -16,14 +17,23 @@ const ALLOWED_MIME_TYPES = new Set([
   "application/pdf",
 ]);
 
-function sanitizeFileName(rawName: string): string {
-  const baseName = rawName.split(/[\\/]/).pop() ?? "attachment";
-  const cleaned = baseName
-    .replace(/[^a-zA-Z0-9._-]/g, "_")
-    .replace(/_+/g, "_")
-    .replace(/^_+/, "")
-    .slice(0, 100);
-  return cleaned || "attachment";
+function readFormString(formData: FormData, ...keys: string[]): string {
+  for (const key of keys) {
+    const val = formData.get(key);
+    if (typeof val === "string" && val.trim() !== "") {
+      return val.trim();
+    }
+  }
+  return "";
+}
+
+function isDuplicateStorageError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("already exists") ||
+    lower.includes("duplicate") ||
+    lower.includes("409")
+  );
 }
 
 export async function POST(request: Request) {
@@ -63,7 +73,11 @@ export async function POST(request: Request) {
       );
     }
 
-    const rawEntryNumber = formData.get("entry_number");
+    const rawEntryNumber = readFormString(
+      formData,
+      "entryNumber",
+      "entry_number"
+    );
     const entryNumber = Number(rawEntryNumber);
     if (
       !Number.isFinite(entryNumber) ||
@@ -75,6 +89,19 @@ export async function POST(request: Request) {
         { status: 400 }
       );
     }
+
+    const rawBookNo = readFormString(formData, "bookNo", "book_no");
+    const bookNo = rawBookNo || String(activeBook.book_no);
+    const personName = readFormString(formData, "personName", "person_name");
+    const documentTitle = readFormString(
+      formData,
+      "documentTitle",
+      "document_title"
+    );
+    const singleFileLabel = readFormString(formData, "fileLabel", "file_label");
+    const fileLabelEntries = formData
+      .getAll("file_labels")
+      .map((val) => (typeof val === "string" ? val.trim() : ""));
 
     const rawFiles = [
       ...formData.getAll("files"),
@@ -110,20 +137,77 @@ export async function POST(request: Request) {
     const supabase = createAdminClient();
     const uploadedAttachments: EntryAttachment[] = [];
     const uploadedPaths: string[] = [];
+    const batchUsedPaths = new Set<string>();
 
-    for (const file of rawFiles) {
+    for (let index = 0; index < rawFiles.length; index += 1) {
+      const file = rawFiles[index];
       const attachmentId = crypto.randomUUID();
-      const safeName = sanitizeFileName(file.name);
-      const storagePath = `${valid.branch.branch_code}/${activeBook.id}/entry-${entryNumber}/${attachmentId}-${safeName}`;
+      const uploadedAtDate = new Date();
+      const uploadedAtIso = uploadedAtDate.toISOString();
+      const resolvedFileLabel =
+        fileLabelEntries[index] || singleFileLabel || "";
+
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
 
-      const { error: uploadError } = await supabase.storage
+      let uniqueCounter = 1;
+      let target = buildAuditAttachmentTarget({
+        branchCode: valid.branch.branch_code,
+        bookNo,
+        entryNumber,
+        personName,
+        documentTitle,
+        fileLabel: resolvedFileLabel || null,
+        originalFilename: file.name,
+        mimeType: file.type,
+        uploadedAt: uploadedAtDate,
+      });
+
+      while (batchUsedPaths.has(target.storagePath)) {
+        uniqueCounter += 1;
+        target = buildAuditAttachmentTarget({
+          branchCode: valid.branch.branch_code,
+          bookNo,
+          entryNumber,
+          personName,
+          documentTitle,
+          fileLabel: resolvedFileLabel || null,
+          originalFilename: file.name,
+          mimeType: file.type,
+          uploadedAt: uploadedAtDate,
+          uniqueSuffix: String(uniqueCounter),
+        });
+      }
+
+      let { error: uploadError } = await supabase.storage
         .from(BUCKET_NAME)
-        .upload(storagePath, buffer, {
+        .upload(target.storagePath, buffer, {
           contentType: file.type,
           upsert: false,
         });
+
+      if (uploadError && isDuplicateStorageError(uploadError.message)) {
+        const randomHex = crypto.randomBytes(2).toString("hex");
+        target = buildAuditAttachmentTarget({
+          branchCode: valid.branch.branch_code,
+          bookNo,
+          entryNumber,
+          personName,
+          documentTitle,
+          fileLabel: resolvedFileLabel || null,
+          originalFilename: file.name,
+          mimeType: file.type,
+          uploadedAt: uploadedAtDate,
+          uniqueSuffix: randomHex,
+        });
+        const retryResult = await supabase.storage
+          .from(BUCKET_NAME)
+          .upload(target.storagePath, buffer, {
+            contentType: file.type,
+            upsert: false,
+          });
+        uploadError = retryResult.error;
+      }
 
       if (uploadError) {
         if (uploadedPaths.length > 0) {
@@ -137,14 +221,19 @@ export async function POST(request: Request) {
         );
       }
 
-      uploadedPaths.push(storagePath);
+      batchUsedPaths.add(target.storagePath);
+      uploadedPaths.push(target.storagePath);
       uploadedAttachments.push({
         id: attachmentId,
-        path: storagePath,
-        file_name: file.name || safeName,
+        path: target.storagePath,
+        file_name: target.standardizedFilename,
+        name: target.standardizedFilename,
+        original_name: file.name,
         mime_type: file.type,
+        type: file.type,
         size: file.size,
-        uploaded_at: new Date().toISOString(),
+        uploaded_at: uploadedAtIso,
+        ...(resolvedFileLabel ? { file_label: resolvedFileLabel } : {}),
       });
     }
 

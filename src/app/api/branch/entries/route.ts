@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
@@ -13,11 +14,14 @@ import {
   MAX_PAGE_NO,
   MIN_PAGE_NO,
 } from "@/lib/branch/register";
+import { buildAuditAttachmentTarget } from "@/lib/storage/naming";
 import type {
   EntryAttachment,
   PaymentType,
   ReviewStatus,
 } from "@/types/database";
+
+const BUCKET_NAME = "notarial-attachments";
 
 const ALLOWED_ACT_TYPES = new Set([
   "Acknowledgment",
@@ -244,7 +248,7 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const expectedPrefix = `${valid.branch.branch_code}/${activeBook.id}/entry-${entryNumber}/`;
+      const branchPrefix = `${valid.branch.branch_code}/`;
       for (const rawAtt of body.attachments) {
         if (!rawAtt || typeof rawAtt !== "object") {
           return NextResponse.json(
@@ -255,13 +259,29 @@ export async function POST(request: NextRequest) {
         const att = rawAtt as Record<string, unknown>;
         const id = typeof att.id === "string" ? att.id.trim() : "";
         const path = typeof att.path === "string" ? att.path.trim() : "";
-        const fileName =
-          typeof att.file_name === "string" ? att.file_name.trim() : "";
-        const mimeType =
-          typeof att.mime_type === "string" ? att.mime_type.trim() : "";
+        const rawFileName =
+          typeof att.file_name === "string" && att.file_name.trim() !== ""
+            ? att.file_name.trim()
+            : typeof att.name === "string"
+              ? att.name.trim()
+              : "";
+        const rawOriginalName =
+          typeof att.original_name === "string" && att.original_name.trim() !== ""
+            ? att.original_name.trim()
+            : undefined;
+        const rawFileLabel =
+          typeof att.file_label === "string" && att.file_label.trim() !== ""
+            ? att.file_label.trim()
+            : undefined;
+        const rawMimeType =
+          typeof att.mime_type === "string" && att.mime_type.trim() !== ""
+            ? att.mime_type.trim()
+            : typeof att.type === "string"
+              ? att.type.trim()
+              : "";
         const size = typeof att.size === "number" ? att.size : NaN;
         const uploadedAt =
-          typeof att.uploaded_at === "string"
+          typeof att.uploaded_at === "string" && att.uploaded_at.trim() !== ""
             ? att.uploaded_at
             : new Date().toISOString();
 
@@ -269,9 +289,11 @@ export async function POST(request: NextRequest) {
           !id ||
           !path ||
           path.includes("..") ||
-          !path.startsWith(expectedPrefix) ||
-          !fileName ||
-          !mimeType ||
+          path.includes("\\") ||
+          path.startsWith("/") ||
+          !path.startsWith(branchPrefix) ||
+          !rawFileName ||
+          !rawMimeType ||
           !Number.isFinite(size) ||
           size <= 0
         ) {
@@ -284,10 +306,20 @@ export async function POST(request: NextRequest) {
         sanitizedAttachments.push({
           id,
           path,
-          file_name: fileName,
-          mime_type: mimeType,
+          file_name: rawFileName,
+          name:
+            typeof att.name === "string" && att.name.trim() !== ""
+              ? att.name.trim()
+              : rawFileName,
+          ...(rawOriginalName ? { original_name: rawOriginalName } : {}),
+          mime_type: rawMimeType,
+          type:
+            typeof att.type === "string" && att.type.trim() !== ""
+              ? att.type.trim()
+              : rawMimeType,
           size,
           uploaded_at: uploadedAt,
+          ...(rawFileLabel ? { file_label: rawFileLabel } : {}),
         });
       }
     }
@@ -329,6 +361,99 @@ export async function POST(request: NextRequest) {
           nextAvailableEntryNumber,
         },
         { status: 423 }
+      );
+    }
+
+    // Re-align attachment paths/names in Supabase Storage if Book No., Entry No.,
+    // or Primary Party changed after pre-upload. Fall back safely on failure.
+    if (sanitizedAttachments.length > 0) {
+      const movedDestinations = new Set<string>();
+      sanitizedAttachments = await Promise.all(
+        sanitizedAttachments.map(async (att) => {
+          let target = buildAuditAttachmentTarget({
+            branchCode: valid.branch.branch_code,
+            bookNo: activeBook.book_no,
+            entryNumber,
+            personName: parties,
+            documentTitle: instrumentTitle,
+            fileLabel: att.file_label ?? null,
+            originalFilename: att.original_name || att.file_name,
+            mimeType: att.mime_type,
+            uploadedAt: att.uploaded_at,
+          });
+
+          if (att.path.startsWith(`${target.directoryPrefix}/`)) {
+            movedDestinations.add(att.path);
+            return att;
+          }
+
+          if (movedDestinations.has(target.storagePath)) {
+            const randomHex = crypto.randomBytes(2).toString("hex");
+            target = buildAuditAttachmentTarget({
+              branchCode: valid.branch.branch_code,
+              bookNo: activeBook.book_no,
+              entryNumber,
+              personName: parties,
+              documentTitle: instrumentTitle,
+              fileLabel: att.file_label ?? null,
+              originalFilename: att.original_name || att.file_name,
+              mimeType: att.mime_type,
+              uploadedAt: att.uploaded_at,
+              uniqueSuffix: randomHex,
+            });
+          }
+
+          try {
+            let { error: moveError } = await supabase.storage
+              .from(BUCKET_NAME)
+              .move(att.path, target.storagePath);
+
+            if (
+              moveError &&
+              moveError.message.toLowerCase().includes("already exists")
+            ) {
+              const randomHex = crypto.randomBytes(2).toString("hex");
+              target = buildAuditAttachmentTarget({
+                branchCode: valid.branch.branch_code,
+                bookNo: activeBook.book_no,
+                entryNumber,
+                personName: parties,
+                documentTitle: instrumentTitle,
+                fileLabel: att.file_label ?? null,
+                originalFilename: att.original_name || att.file_name,
+                mimeType: att.mime_type,
+                uploadedAt: att.uploaded_at,
+                uniqueSuffix: randomHex,
+              });
+              const retryMove = await supabase.storage
+                .from(BUCKET_NAME)
+                .move(att.path, target.storagePath);
+              moveError = retryMove.error;
+            }
+
+            if (moveError) {
+              console.warn(
+                `Failed to re-align attachment "${att.path}" to "${target.storagePath}":`,
+                moveError.message
+              );
+              return att;
+            }
+
+            movedDestinations.add(target.storagePath);
+            return {
+              ...att,
+              path: target.storagePath,
+              file_name: target.standardizedFilename,
+              name: target.standardizedFilename,
+            };
+          } catch (moveErr) {
+            console.warn(
+              `Unexpected error moving attachment "${att.path}" to "${target.storagePath}":`,
+              moveErr
+            );
+            return att;
+          }
+        })
       );
     }
 

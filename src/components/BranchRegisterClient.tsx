@@ -14,9 +14,10 @@ import {
   ArrowLeftRight,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Eye,
-  FileCheck2,
   FilePlus2,
   FileText,
   Flag,
@@ -29,51 +30,41 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
-  Upload,
   X,
 } from "lucide-react";
 import type {
   BranchRegisterSnapshot,
   LockedEntrySummary,
 } from "@/lib/branch/register";
+import {
+  extractPrimaryPersonName,
+  splitFilenameAndExtension,
+} from "@/lib/storage/naming";
 import type {
   EntryAttachment,
   NotarialEntry,
-  PaymentType,
   ReviewStatus,
 } from "@/types/database";
 import AttachmentViewerPane from "@/components/AttachmentViewerPane";
+import EncodeEntryWorkspace, {
+  MAX_ENTRY_NUMBER,
+  MAX_PAGE_NO,
+  MIN_PAGE_NO,
+  PaymentTypePill,
+  formatAttachmentSize,
+  getPageForEntry,
+  type EntryFormState,
+  type EntryLockState,
+  type PendingAttachmentFile,
+} from "@/components/EncodeEntryWorkspace";
 import {
   AttachmentSkeleton,
   EntryListSkeleton,
   TableRowsSkeleton,
 } from "@/components/Skeletons";
 
-const NOTARIAL_ACT_TYPES = [
-  "Acknowledgment",
-  "Jurat",
-  "Oath / Affirmation",
-  "Copy Certification",
-  "Signature Witnessing",
-] as const;
-
 interface BranchRegisterClientProps {
   initialSnapshot: BranchRegisterSnapshot;
-}
-
-interface EntryFormState {
-  entry_number: string;
-  page_no: string;
-  instrument_title: string;
-  parties: string;
-  secondary_parties: string;
-  competent_evidence_id: string;
-  notarized_at: string;
-  notarial_act_type: string;
-  amount_paid: string;
-  payment_type: PaymentType;
-  acknowledgement_receipt: string;
-  place_and_remarks: string;
 }
 
 type BranchWorkspaceTab = "encode" | "entries";
@@ -139,17 +130,6 @@ function getManilaTodayDateKey(): string {
   return new Date(manilaMs).toISOString().slice(0, 10);
 }
 
-const MIN_PAGE_NO = 2;
-const MAX_PAGE_NO = 106;
-const MAX_ENTRY_NUMBER = 525;
-
-function getPageForEntry(entryNumber: number): number {
-  return Math.min(
-    MAX_PAGE_NO,
-    Math.max(MIN_PAGE_NO, Math.ceil(entryNumber / 5) + 1)
-  );
-}
-
 function createBlankForm(nextEntryNumber: number | null): EntryFormState {
   return {
     entry_number: nextEntryNumber !== null ? String(nextEntryNumber) : "",
@@ -183,22 +163,6 @@ function findNextAvailable(
 const LOCK_TOKEN_STORAGE_KEY = "notarial_entry_lock_token";
 const LOCK_HEARTBEAT_MS = 30_000;
 
-type EntryLockState =
-  | { status: "idle" }
-  | { status: "acquiring"; entryNumber: number }
-  | {
-      status: "acquired";
-      entryNumber: number;
-      lockedByName: string;
-      expiresAt: string;
-    }
-  | {
-      status: "locked_by_other";
-      entryNumber: number;
-      lockedByName: string;
-      expiresAt?: string;
-    };
-
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const ALLOWED_ATTACHMENT_TYPES = new Set([
   "image/jpeg",
@@ -206,33 +170,6 @@ const ALLOWED_ATTACHMENT_TYPES = new Set([
   "image/webp",
   "application/pdf",
 ]);
-
-interface PendingAttachmentFile {
-  id: string;
-  file: File;
-  previewUrl: string | null;
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function renderPaymentTypeBadge(paymentType: PaymentType) {
-  if (paymentType === "partial") {
-    return (
-      <span className="inline-flex items-center rounded-full border border-amber-300 bg-[#FFFBEB] px-2 py-0.5 text-xs font-semibold text-[#78350F]">
-        Partial Payment
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center rounded-full border border-emerald-300 bg-[#ECFDF5] px-2 py-0.5 text-xs font-semibold text-[#065F46]">
-      Full Amount
-    </span>
-  );
-}
 
 function renderReviewBadge(entry: NotarialEntry) {
   if (entry.review_status === "approved") {
@@ -287,6 +224,7 @@ export default function BranchRegisterClient({
   );
 
   const [activeTab, setActiveTab] = useState<BranchWorkspaceTab>("encode");
+  const [showCommissionDetails, setShowCommissionDetails] = useState(false);
   const [summaryScope, setSummaryScope] = useState<SummaryScope>(
     initialSnapshot.scope ?? "page"
   );
@@ -823,10 +761,12 @@ export default function BranchRegisterClient({
       const previewUrl = file.type.startsWith("image/")
         ? URL.createObjectURL(file)
         : null;
+      const { baseName } = splitFilenameAndExtension(file.name, file.type);
 
       added.push({
         id: `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         file,
+        fileLabel: baseName,
         previewUrl,
       });
     }
@@ -837,6 +777,14 @@ export default function BranchRegisterClient({
     if (added.length > 0) {
       setSelectedFiles((prev) => [...prev, ...added]);
     }
+  }
+
+  function handleUpdateSelectedFileLabel(fileId: string, label: string) {
+    setSelectedFiles((prev) =>
+      prev.map((item) =>
+        item.id === fileId ? { ...item, fileLabel: label } : item
+      )
+    );
   }
 
   function handleRemoveSelectedFile(fileId: string) {
@@ -860,6 +808,45 @@ export default function BranchRegisterClient({
     });
     setFilePickerError(null);
   }
+
+  function handleSetNotarizedNow() {
+    setForm((prev) => ({
+      ...prev,
+      notarized_at: toLocalDateTimeInputValue(new Date()),
+    }));
+  }
+
+  function handleResetDraftFields() {
+    setFormError(null);
+    setSubmitError(null);
+    setForm((prev) => ({
+      ...createBlankForm(
+        Number.isInteger(Number(prev.entry_number))
+          ? Number(prev.entry_number)
+          : snapshot.nextAvailableEntryNumber
+      ),
+      entry_number: prev.entry_number,
+      page_no: prev.page_no,
+      notarized_at: toLocalDateTimeInputValue(new Date()),
+    }));
+    clearSelectedFiles();
+  }
+
+  const pageEntriesByNumber = useMemo(() => {
+    const map = new Map<number, NotarialEntry>();
+    const cachedPage = pageCacheRef.current.get(previewPageNo) ?? [];
+    for (const entry of cachedPage) {
+      if (entry.page_no === previewPageNo) {
+        map.set(entry.entry_number, entry);
+      }
+    }
+    for (const entry of snapshot.entries) {
+      if (entry.page_no === previewPageNo) {
+        map.set(entry.entry_number, entry);
+      }
+    }
+    return map;
+  }, [previewPageNo, snapshot.entries]);
 
   function handleReviewSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -974,8 +961,20 @@ export default function BranchRegisterClient({
       if (selectedFiles.length > 0) {
         const uploadFormData = new FormData();
         uploadFormData.append("entry_number", String(targetEntryNumber));
+        uploadFormData.append("entryNumber", String(targetEntryNumber));
+        if (snapshot.book?.book_no !== undefined) {
+          uploadFormData.append("bookNo", String(snapshot.book.book_no));
+        }
+        const primaryPerson = extractPrimaryPersonName(form.parties);
+        if (primaryPerson) {
+          uploadFormData.append("personName", primaryPerson);
+        }
+        if (form.instrument_title.trim()) {
+          uploadFormData.append("documentTitle", form.instrument_title.trim());
+        }
         for (const item of selectedFiles) {
           uploadFormData.append("files", item.file);
+          uploadFormData.append("file_labels", item.fileLabel.trim());
         }
 
         const uploadResponse = await fetch("/api/branch/upload", {
@@ -1459,41 +1458,81 @@ export default function BranchRegisterClient({
         </div>
       </nav>
 
-      <div className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
-        {/* Locked Branch & Book Header */}
-        <header className="rounded-xl border border-[#DFD7C8] bg-white p-5 shadow-xs sm:p-6">
-          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#EAE3D5] pb-4">
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className="inline-flex items-center rounded-full border border-[#B48A3E]/50 bg-[#1B2A4A] px-3 py-1 text-xs font-semibold text-[#FBF5E8]">
-                  {branchDisplay}
-                </span>
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-3 py-1 text-xs font-medium text-[#1C2434]">
-                  <Monitor className="h-3.5 w-3.5 text-[#B48A3E]" />
-                  {snapshot.deviceLabel}
-                </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-[#ECFDF5] px-2.5 py-1 text-xs font-medium text-[#065F46]">
-                  <Lock className="h-3 w-3" />
-                  Append-Only Register
-                </span>
-              </div>
-              <h1 className="font-serif text-xl font-bold text-[#1B2A4A] sm:text-2xl">
+      <div className="mx-auto max-w-7xl space-y-5 px-4 py-5 sm:px-6">
+        {/* Compact Branch & Book Context Ribbon */}
+        <header className="rounded-xl border border-[#DFD7C8] bg-white px-4 py-3.5 shadow-xs sm:px-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="inline-flex items-center rounded-full border border-[#B48A3E]/50 bg-[#1B2A4A] px-3 py-1 text-xs font-semibold text-[#FBF5E8]">
+                {branchDisplay}
+              </span>
+              <h1 className="font-serif text-lg font-bold text-[#1B2A4A] sm:text-xl">
                 {branchDisplay} &mdash; Notarial Register
               </h1>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 text-xs font-medium text-[#1C2434]">
+                <Monitor className="h-3.5 w-3.5 text-[#B48A3E]" />
+                {snapshot.deviceLabel}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#ECFDF5] px-2.5 py-0.5 text-xs font-medium text-[#065F46]">
+                <Lock className="h-3 w-3" />
+                Append-Only
+              </span>
             </div>
+
+            {snapshot.book ? (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-[#475569]">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span>
+                    <strong className="font-semibold text-[#1B2A4A]">
+                      {snapshot.book.notary_name}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true" className="text-[#CBD5E1]">
+                    &bull;
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-[#1B2A4A]">
+                    Book {snapshot.bookDisplayNo}
+                  </span>
+                  <span aria-hidden="true" className="text-[#CBD5E1]">
+                    &bull;
+                  </span>
+                  <span className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
+                    Page {snapshot.latestPageNo}
+                  </span>
+                  <span aria-hidden="true" className="text-[#CBD5E1]">
+                    &bull;
+                  </span>
+                  <span className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
+                    Series {snapshot.book.series_year}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowCommissionDetails((prev) => !prev)}
+                  aria-expanded={showCommissionDetails}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-[#DFD7C8] bg-[#FAF7F1] px-3 py-1.5 text-xs font-semibold text-[#1B2A4A] transition hover:border-[#B48A3E]"
+                >
+                  Book &amp; Commission Details
+                  {showCommissionDetails ? (
+                    <ChevronUp className="h-3.5 w-3.5 text-[#64748B]" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 text-[#64748B]" />
+                  )}
+                </button>
+              </div>
+            ) : null}
           </div>
 
-          {/* Read-only Notarial Book Metadata */}
-          {snapshot.book ? (
-            <dl className="mt-4 grid grid-cols-2 gap-4 rounded-xl border border-[#EAE3D5] bg-[#FAF7F1] p-4 text-sm sm:grid-cols-4 lg:grid-cols-7">
-              <div>
-                <dt className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                  Notary Public
-                </dt>
-                <dd className="mt-0.5 font-semibold text-[#1B2A4A]">
-                  {snapshot.book.notary_name}
-                </dd>
-              </div>
+          {!snapshot.book && (
+            <div className="mt-3 rounded-lg border border-amber-200 bg-[#FFFBEB] p-3 text-sm text-[#78350F]">
+              No active Notarial Book found for {branchDisplay}. Please contact
+              the owner.
+            </div>
+          )}
+
+          {snapshot.book && showCommissionDetails && (
+            <dl className="mt-3 grid grid-cols-1 gap-3 border-t border-[#EAE3D5] pt-3 text-sm sm:grid-cols-3">
               <div>
                 <dt className="text-xs font-semibold uppercase tracking-wider text-slate-600">
                   Jurisdiction
@@ -1518,36 +1557,7 @@ export default function BranchRegisterClient({
                   {formatDateOnly(snapshot.book.commission_expiry)}
                 </dd>
               </div>
-              <div>
-                <dt className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                  Book No.
-                </dt>
-                <dd className="mt-0.5 font-mono font-bold tabular-nums text-[#1B2A4A]">
-                  {snapshot.bookDisplayNo}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                  Current Page No.
-                </dt>
-                <dd className="mt-0.5 font-mono font-bold tabular-nums text-[#1B2A4A]">
-                  {snapshot.latestPageNo}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                  Series Year
-                </dt>
-                <dd className="mt-0.5 font-mono font-bold tabular-nums text-[#1B2A4A]">
-                  {snapshot.book.series_year}
-                </dd>
-              </div>
             </dl>
-          ) : (
-            <div className="mt-4 rounded-lg border border-amber-200 bg-[#FFFBEB] p-3 text-sm text-[#78350F]">
-              No active Notarial Book found for {branchDisplay}. Please contact
-              the owner.
-            </div>
           )}
         </header>
 
@@ -1582,614 +1592,39 @@ export default function BranchRegisterClient({
 
         {/* VIEW 1: Encode New Entry */}
         {activeTab === "encode" && (
-          <section className="rounded-xl border border-[#DFD7C8] bg-white p-5 shadow-xs sm:p-6">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-[#EAE3D5] pb-3">
-              <div className="flex items-center gap-2">
-                <BookOpen className="h-5 w-5 text-[#B48A3E]" />
-                <h2 className="font-serif text-lg font-bold text-[#1B2A4A]">
-                  Encode New Notarial Entry ({branchDisplay})
-                </h2>
-              </div>
-              <span className="font-mono text-xs font-medium tabular-nums text-[#64748B]">
-                5 entries per page &bull; Target Page {previewPageNo}
-              </span>
-            </div>
-
-            {snapshot.book && snapshot.isBookFull && (
-              <div
-                role="alert"
-                className="mb-4 flex items-start gap-2.5 rounded-xl border border-red-300 bg-[#FEF2F2] px-4 py-3.5 text-sm font-medium text-[#7F1D1D]"
-              >
-                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-700" />
-                <span>
-                  Book {snapshot.bookDisplayNo} (Series{" "}
-                  {snapshot.book.series_year}) has reached the maximum 525
-                  entries (Pages 2&ndash;106) for {branchDisplay}. Please notify
-                  the Owner to open a new Notarial Book.
-                </span>
-              </div>
-            )}
-
-            {formError && (
-              <div
-                role="alert"
-                className="mb-4 flex items-center gap-2 rounded-lg border border-red-300 bg-[#FEF2F2] px-4 py-3 text-sm text-[#7F1D1D]"
-              >
-                <ShieldAlert className="h-4 w-4 shrink-0 text-red-600" />
-                <span>{formError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleReviewSubmit} className="space-y-4">
-              <fieldset
-                disabled={!snapshot.book || snapshot.isBookFull}
-                className="space-y-4 disabled:opacity-65"
-              >
-                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-                  <div>
-                    <div className="mb-1 flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="entry_number"
-                        className="block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                      >
-                        1. Entry No. *
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => setIsCustomEntryMode((prev) => !prev)}
-                        className="text-xs font-semibold text-slate-700 underline underline-offset-2 hover:text-slate-950"
-                      >
-                        {isCustomEntryMode ? "Use Dropdown" : "Custom #"}
-                      </button>
-                    </div>
-
-                    {isCustomEntryMode ? (
-                      <input
-                        id="entry_number"
-                        type="number"
-                        min={1}
-                        max={MAX_ENTRY_NUMBER}
-                        step={1}
-                        required
-                        value={form.entry_number}
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          const num = Number(raw);
-                          setForm((prev) => ({
-                            ...prev,
-                            entry_number: raw,
-                            page_no:
-                              Number.isInteger(num) &&
-                              num >= 1 &&
-                              num <= MAX_ENTRY_NUMBER
-                                ? String(getPageForEntry(num))
-                                : prev.page_no,
-                          }));
-                        }}
-                        className={`min-h-[44px] w-full rounded-lg border px-3 py-2 font-mono text-base font-semibold tabular-nums text-slate-900 focus:outline-none focus:ring-1 md:text-sm ${
-                          isDuplicateSelected ||
-                          isOutOfBoundsEntry ||
-                          isLockedByOtherSelected
-                            ? "border-red-500 bg-red-50 focus:border-red-600 focus:ring-red-600"
-                            : "border-slate-300 focus:border-slate-900 focus:ring-slate-900"
-                        }`}
-                      />
-                    ) : (
-                      <select
-                        id="entry_number"
-                        required
-                        value={form.entry_number}
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          const num = Number(raw);
-                          setForm((prev) => ({
-                            ...prev,
-                            entry_number: raw,
-                            page_no:
-                              Number.isInteger(num) &&
-                              num >= 1 &&
-                              num <= MAX_ENTRY_NUMBER
-                                ? String(getPageForEntry(num))
-                                : prev.page_no,
-                          }));
-                        }}
-                        className={`min-h-[44px] w-full rounded-lg border px-3 py-2 font-mono text-base font-semibold tabular-nums text-slate-900 focus:outline-none focus:ring-1 md:text-sm ${
-                          isLockedByOtherSelected
-                            ? "border-red-500 bg-red-50 focus:border-red-600 focus:ring-red-600"
-                            : "border-slate-300 bg-white focus:border-slate-900 focus:ring-slate-900"
-                        }`}
-                      >
-                        {snapshot.isBookFull ? (
-                          <option value="">Book Full (525 / 525)</option>
-                        ) : (
-                          entryOptions.map((num) => {
-                            const isUsed = usedEntrySet.has(num);
-                            const holderName = lockedByOtherMap.get(num);
-                            const isLockedOther = Boolean(holderName);
-                            return (
-                              <option
-                                key={num}
-                                value={String(num)}
-                                disabled={isUsed || isLockedOther}
-                              >
-                                {isUsed
-                                  ? `Entry #${num} — Used (Locked)`
-                                  : isLockedOther
-                                    ? `Entry #${num} — In use by ${holderName}`
-                                    : `Entry #${num} (Available)`}
-                              </option>
-                            );
-                          })
-                        )}
-                      </select>
-                    )}
-
-                    {isOutOfBoundsEntry ? (
-                      <p
-                        role="alert"
-                        className="mt-1 text-xs font-medium text-red-700"
-                      >
-                        Entry No. cannot exceed 525 per book.
-                      </p>
-                    ) : isDuplicateSelected ? (
-                      <p
-                        role="alert"
-                        className="mt-1 text-xs font-medium text-red-700"
-                      >
-                        Entry No. #{parsedEntryNumber} is already used by{" "}
-                        {branchDisplay} and cannot be selected.
-                      </p>
-                    ) : isLockedByOtherSelected ? (
-                      <p
-                        role="alert"
-                        className="mt-1 text-xs font-medium text-red-700"
-                      >
-                        In use by {lockedByOtherName}.
-                      </p>
-                    ) : lockState.status === "acquired" &&
-                      lockState.entryNumber === parsedEntryNumber ? (
-                      <p className="mt-1 inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-[#ECFDF5] px-2 py-0.5 text-xs font-semibold text-[#065F46]">
-                        <ShieldCheck className="h-3 w-3 shrink-0" />
-                        Reserved for your account &bull; Entry #
-                        {parsedEntryNumber}
-                      </p>
-                    ) : (
-                      <p className="mt-1 text-xs text-slate-500">
-                        Max 525 per book (1&ndash;525)
-                      </p>
-                    )}
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="page_no"
-                      className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                    >
-                      Page No. (2&ndash;106) *
-                    </label>
-                    <input
-                      id="page_no"
-                      type="number"
-                      min={MIN_PAGE_NO}
-                      max={MAX_PAGE_NO}
-                      step={1}
-                      required
-                      value={form.page_no}
-                      onChange={(e) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          page_no: e.target.value,
-                        }))
-                      }
-                      className={`min-h-[44px] w-full rounded-lg border px-3 py-2 font-mono text-base font-semibold tabular-nums text-slate-900 focus:outline-none focus:ring-1 md:text-sm ${
-                        isOutOfBoundsPage
-                          ? "border-red-500 bg-red-50 focus:border-red-600 focus:ring-red-600"
-                          : "border-[#DFD7C8] bg-white focus:border-[#1B2A4A] focus:ring-[#1B2A4A]"
-                      }`}
-                    />
-                    {isOutOfBoundsPage ? (
-                      <p
-                        role="alert"
-                        className="mt-1 text-xs font-medium text-red-700"
-                      >
-                        Page No. must be between 2 and 106.
-                      </p>
-                    ) : (
-                      <p className="mt-1 text-xs text-slate-500">
-                        5 entries per page
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="sm:col-span-2 lg:col-span-2">
-                  <label
-                    htmlFor="instrument_title"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    2. Title / Description of Instrument *
-                  </label>
-                  <input
-                    id="instrument_title"
-                    type="text"
-                    required
-                    placeholder="e.g. Deed of Absolute Sale / Affidavit of Loss"
-                    value={form.instrument_title}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        instrument_title: e.target.value,
-                      }))
-                    }
-                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-slate-900 placeholder:text-slate-500 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="notarial_act_type"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    7. Type of Notarial Act *
-                  </label>
-                  <select
-                    id="notarial_act_type"
-                    required
-                    value={form.notarial_act_type}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        notarial_act_type: e.target.value,
-                      }))
-                    }
-                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-slate-900 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  >
-                    {NOTARIAL_ACT_TYPES.map((actType) => (
-                      <option key={actType} value={actType}>
-                        {actType}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid gap-4 lg:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor="parties"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    3. Names &amp; Addresses of Parties *
-                  </label>
-                  <textarea
-                    id="parties"
-                    rows={2}
-                    required
-                    placeholder="e.g. Juan Dela Cruz — Brgy. Lagao, General Santos City"
-                    value={form.parties}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, parties: e.target.value }))
-                    }
-                    className="w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-slate-900 placeholder:text-slate-500 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="secondary_parties"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    4. Names &amp; Addresses of Parties (Optional)
-                  </label>
-                  <textarea
-                    id="secondary_parties"
-                    rows={2}
-                    placeholder="Additional parties for next register column (leave blank if none)"
-                    value={form.secondary_parties}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        secondary_parties: e.target.value,
-                      }))
-                    }
-                    className="w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-slate-900 placeholder:text-slate-500 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label
-                    htmlFor="competent_evidence_id"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    5. Competent Evidence of Identity
-                  </label>
-                  <input
-                    id="competent_evidence_id"
-                    type="text"
-                    placeholder="e.g. PhilSys ID No. 1234-5678-9012 / Driver's License"
-                    value={form.competent_evidence_id}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        competent_evidence_id: e.target.value,
-                      }))
-                    }
-                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-slate-900 placeholder:text-slate-500 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="notarized_at"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    6. Date &amp; Time of Notarization *
-                  </label>
-                  <input
-                    id="notarized_at"
-                    type="datetime-local"
-                    required
-                    value={form.notarized_at}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        notarized_at: e.target.value,
-                      }))
-                    }
-                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 font-mono text-base tabular-nums text-slate-900 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div>
-                  <label
-                    htmlFor="amount_paid"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    8a. Amount Paid (₱) *
-                  </label>
-                  <input
-                    id="amount_paid"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    required
-                    placeholder="0.00"
-                    value={form.amount_paid}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        amount_paid: e.target.value,
-                      }))
-                    }
-                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 font-mono text-base tabular-nums text-slate-900 placeholder:font-sans placeholder:text-slate-500 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-
-                <div>
-                  <span className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600">
-                    8b. Payment Type *
-                  </span>
-                  <div
-                    role="radiogroup"
-                    aria-label="Payment Type"
-                    className="grid min-h-[44px] grid-cols-2 gap-1.5 rounded-lg border border-[#DFD7C8] bg-[#FAF7F1] p-1"
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setForm((prev) => ({ ...prev, payment_type: "full" }))
-                      }
-                      aria-pressed={form.payment_type === "full"}
-                      className={`rounded-md px-2 py-1.5 text-xs font-semibold transition ${
-                        form.payment_type === "full"
-                          ? "bg-[#1B2A4A] text-white shadow-2xs"
-                          : "text-slate-700 hover:bg-white"
-                      }`}
-                    >
-                      Full Amount
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setForm((prev) => ({
-                          ...prev,
-                          payment_type: "partial",
-                        }))
-                      }
-                      aria-pressed={form.payment_type === "partial"}
-                      className={`rounded-md px-2 py-1.5 text-xs font-semibold transition ${
-                        form.payment_type === "partial"
-                          ? "bg-amber-700 text-white shadow-2xs"
-                          : "text-slate-700 hover:bg-white"
-                      }`}
-                    >
-                      Partial Payment
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="acknowledgement_receipt"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    8c. Acknowledgement Receipt
-                  </label>
-                  <input
-                    id="acknowledgement_receipt"
-                    type="text"
-                    placeholder="e.g. AR-2026-001"
-                    value={form.acknowledgement_receipt}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        acknowledgement_receipt: e.target.value,
-                      }))
-                    }
-                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 font-mono text-base tabular-nums text-slate-900 placeholder:font-sans placeholder:text-slate-500 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="place_and_remarks"
-                    className="mb-1 block text-xs font-semibold uppercase tracking-wide text-slate-600"
-                  >
-                    9. Place / Remarks (Optional)
-                  </label>
-                  <input
-                    id="place_and_remarks"
-                    type="text"
-                    placeholder="Other than Notary's office / remarks"
-                    value={form.place_and_remarks}
-                    onChange={(e) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        place_and_remarks: e.target.value,
-                      }))
-                    }
-                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-slate-900 placeholder:text-slate-500 focus:border-[#1B2A4A] focus:outline-none md:text-sm"
-                  />
-                </div>
-              </div>
-
-              {/* Multi-file Attachment Picker */}
-              <div className="space-y-3 rounded-xl border border-dashed border-[#DFD7C8] bg-[#FAF7F1] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <label
-                      htmlFor="entry_attachments"
-                      className="block text-xs font-semibold uppercase tracking-wide text-slate-700"
-                    >
-                      10. Supporting Scans &amp; IDs (Optional)
-                    </label>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      Attach scanned instruments, valid IDs, or photos for
-                      lawyer review (JPG, PNG, WebP, or PDF &bull; max 10 MB
-                      each).
-                    </p>
-                  </div>
-                  <label
-                    htmlFor="entry_attachments"
-                    className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 shadow-2xs transition hover:bg-slate-100"
-                  >
-                    <Upload className="h-4 w-4" />
-                    Attach Files
-                    <input
-                      id="entry_attachments"
-                      type="file"
-                      multiple
-                      accept="image/jpeg,image/png,image/webp,application/pdf"
-                      onChange={(e) => {
-                        handleSelectFiles(e.target.files);
-                        e.target.value = "";
-                      }}
-                      className="sr-only"
-                    />
-                  </label>
-                </div>
-
-                {filePickerError && (
-                  <div
-                    role="alert"
-                    className="rounded-lg border border-red-200 bg-[#FEF2F2] px-3 py-2 text-xs text-[#7F1D1D]"
-                  >
-                    {filePickerError}
-                  </div>
-                )}
-
-                {selectedFiles.length > 0 && (
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-                    {selectedFiles.map((item) => (
-                      <div
-                        key={item.id}
-                        className="flex items-center gap-3 rounded-lg border border-slate-200 bg-white p-2.5"
-                      >
-                        {item.previewUrl ? (
-                          /* eslint-disable-next-line @next/next/no-img-element */
-                          <img
-                            src={item.previewUrl}
-                            alt={item.file.name}
-                            className="h-12 w-12 shrink-0 rounded border border-slate-200 object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded border border-red-200 bg-red-50 text-red-700">
-                            <FileText className="h-5 w-5" />
-                          </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold text-slate-900">
-                            {item.file.name}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            {formatFileSize(item.file.size)}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveSelectedFile(item.id)}
-                          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600"
-                          aria-label={`Remove ${item.file.name}`}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {isLockedByOtherSelected && (
-                <div
-                  role="alert"
-                  className="flex flex-col gap-3 rounded-xl border border-red-300 bg-[#FEF2F2] p-4 text-sm text-[#7F1D1D] sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-700" />
-                    <span className="font-medium">
-                      Entry #{parsedEntryNumber} is currently being used by{" "}
-                      <strong>{lockedByOtherName}</strong>. You cannot proceed
-                      while this entry is in use.
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleSwitchToNextAvailableEntry}
-                    disabled={nextUnlockedEntryNumber === null}
-                    className="inline-flex min-h-[44px] shrink-0 items-center justify-center rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#121D36] disabled:opacity-50"
-                  >
-                    Switch to Next Available Entry
-                    {nextUnlockedEntryNumber !== null
-                      ? ` (#${nextUnlockedEntryNumber})`
-                      : ""}
-                  </button>
-                </div>
-              )}
-
-              <div className="flex items-center justify-end border-t border-[#EAE3D5] pt-4">
-                <button
-                  type="submit"
-                  disabled={
-                    !snapshot.book ||
-                    snapshot.isBookFull ||
-                    isDuplicateSelected ||
-                    isLockedByOtherSelected ||
-                    isOutOfBoundsEntry ||
-                    isOutOfBoundsPage ||
-                    !hasValidAmountPaid
-                  }
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#1B2A4A] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#121D36] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
-                >
-                  <FileCheck2 className="h-4 w-4 text-[#B48A3E]" />
-                  Review &amp; Confirm Entry
-                </button>
-              </div>
-              </fieldset>
-            </form>
-          </section>
+          <EncodeEntryWorkspace
+            snapshot={snapshot}
+            branchDisplay={branchDisplay}
+            form={form}
+            setForm={setForm}
+            entryOptions={entryOptions}
+            usedEntryNumbersCount={usedEntryNumbers.length}
+            usedEntrySet={usedEntrySet}
+            lockedByOtherMap={lockedByOtherMap}
+            lockState={lockState}
+            parsedEntryNumber={parsedEntryNumber}
+            previewPageNo={previewPageNo}
+            isCustomEntryMode={isCustomEntryMode}
+            setIsCustomEntryMode={setIsCustomEntryMode}
+            isOutOfBoundsEntry={isOutOfBoundsEntry}
+            isOutOfBoundsPage={isOutOfBoundsPage}
+            isDuplicateSelected={isDuplicateSelected}
+            isLockedByOtherSelected={isLockedByOtherSelected}
+            lockedByOtherName={lockedByOtherName}
+            nextUnlockedEntryNumber={nextUnlockedEntryNumber}
+            hasValidAmountPaid={hasValidAmountPaid}
+            formError={formError}
+            selectedFiles={selectedFiles}
+            filePickerError={filePickerError}
+            pageEntriesByNumber={pageEntriesByNumber}
+            onSelectFiles={handleSelectFiles}
+            onRemoveSelectedFile={handleRemoveSelectedFile}
+            onUpdateSelectedFileLabel={handleUpdateSelectedFileLabel}
+            onSwitchToNextAvailableEntry={handleSwitchToNextAvailableEntry}
+            onSetNotarizedNow={handleSetNotarizedNow}
+            onResetDraftFields={handleResetDraftFields}
+            onReviewSubmit={handleReviewSubmit}
+          />
         )}
 
         {/* VIEW 2: Uploaded Register Entries + Summary Bar + Clickable Details Modal */}
@@ -2890,7 +2325,7 @@ export default function BranchRegisterClient({
                   </dt>
                   <dd className="mt-0.5 flex flex-wrap items-center gap-2 font-mono font-bold tabular-nums text-emerald-800">
                     <span>{formatPhp(Number(form.amount_paid || 0))}</span>
-                    {renderPaymentTypeBadge(form.payment_type)}
+                    <PaymentTypePill paymentType={form.payment_type} />
                   </dd>
                 </div>
                 <div>
@@ -2939,10 +2374,11 @@ export default function BranchRegisterClient({
                             )}
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-xs font-medium text-slate-900">
-                                {item.file.name}
+                                {item.fileLabel.trim() || item.file.name}
                               </div>
-                              <div className="text-xs text-slate-500">
-                                {formatFileSize(item.file.size)}
+                              <div className="truncate text-xs text-slate-500">
+                                {item.file.name} &bull;{" "}
+                                {formatAttachmentSize(item.file.size)}
                               </div>
                             </div>
                           </div>

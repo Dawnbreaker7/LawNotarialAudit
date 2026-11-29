@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import {
+  Download,
   ExternalLink,
   FileText,
   Loader2,
@@ -10,11 +11,20 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import {
+  formatPhtUploadTimestamp,
+  getAttachmentDisplayName,
+} from "@/lib/storage/naming";
 import type { EntryAttachment } from "@/types/database";
 
 interface AttachmentViewerPaneProps {
   attachments: EntryAttachment[];
   emptyMessage?: string;
+}
+
+interface SignedUrlPair {
+  previewUrl: string;
+  downloadUrl: string;
 }
 
 function formatFileSize(bytes: number): string {
@@ -30,7 +40,9 @@ export default function AttachmentViewerPane({
   const [selectedId, setSelectedId] = useState<string>(
     attachments[0]?.id ?? ""
   );
-  const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
+  const [signedUrls, setSignedUrls] = useState<Record<string, SignedUrlPair>>(
+    {}
+  );
   const [loadingId, setLoadingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [zoomed, setZoomed] = useState(false);
@@ -47,14 +59,19 @@ export default function AttachmentViewerPane({
   async function loadSignedUrl(attachment: EntryAttachment) {
     setLoadingId(attachment.id);
     setErrorMsg(null);
+    const displayName = getAttachmentDisplayName(attachment);
     try {
       const res = await fetch("/api/attachments/signed-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: attachment.path }),
+        body: JSON.stringify({
+          path: attachment.path,
+          fileName: displayName,
+        }),
       });
       const payload = (await res.json().catch(() => ({}))) as {
         url?: string;
+        downloadUrl?: string;
         error?: string;
       };
       if (!res.ok || !payload.url) {
@@ -63,7 +80,10 @@ export default function AttachmentViewerPane({
       }
       setSignedUrls((prev) => ({
         ...prev,
-        [attachment.id]: payload.url!,
+        [attachment.id]: {
+          previewUrl: payload.url!,
+          downloadUrl: payload.downloadUrl ?? payload.url!,
+        },
       }));
     } catch {
       setErrorMsg("Network error while loading attachment.");
@@ -88,9 +108,16 @@ export default function AttachmentViewerPane({
     );
   }
 
-  const activeUrl = activeAttachment ? signedUrls[activeAttachment.id] : null;
-  const isPdf = activeAttachment?.mime_type === "application/pdf";
+  const activeUrls = activeAttachment ? signedUrls[activeAttachment.id] : null;
+  const activeUrl = activeUrls?.previewUrl ?? null;
+  const activeDownloadUrl = activeUrls?.downloadUrl ?? activeUrl;
+  const activeMime =
+    activeAttachment?.mime_type ?? activeAttachment?.type ?? "";
+  const isPdf = activeMime === "application/pdf";
   const isLoading = loadingId === activeAttachment?.id && !activeUrl;
+  const activeDisplayName = activeAttachment
+    ? getAttachmentDisplayName(activeAttachment)
+    : "";
 
   return (
     <div className="space-y-3">
@@ -98,6 +125,7 @@ export default function AttachmentViewerPane({
       <div className="flex flex-wrap gap-2">
         {attachments.map((file, idx) => {
           const isActive = file.id === activeAttachment?.id;
+          const chipName = getAttachmentDisplayName(file);
           return (
             <button
               key={file.id}
@@ -106,23 +134,34 @@ export default function AttachmentViewerPane({
                 setSelectedId(file.id);
                 setZoomed(false);
               }}
-              className={`inline-flex min-h-[40px] max-w-full items-center gap-2 rounded-lg border px-3 py-1.5 text-left text-xs font-medium transition ${
+              className={`inline-flex min-h-[44px] max-w-full flex-col justify-center rounded-lg border px-3 py-1.5 text-left text-xs font-medium transition ${
                 isActive
-                  ? "border-slate-900 bg-slate-900 text-white"
-                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  ? "border-[#1B2A4A] bg-[#1B2A4A] text-white"
+                  : "border-[#DFD7C8] bg-white text-[#1C2434] hover:bg-[#FAF7F1]"
               }`}
             >
-              <FileText className="h-3.5 w-3.5 shrink-0" />
-              <span className="max-w-[170px] truncate">
-                {idx + 1}. {file.file_name}
+              <span className="flex items-center gap-2">
+                <FileText className="h-3.5 w-3.5 shrink-0" />
+                <span className="max-w-[200px] truncate">
+                  {idx + 1}. {chipName}
+                </span>
+                <span
+                  className={`font-mono tabular-nums ${
+                    isActive ? "text-slate-300" : "text-[#64748B]"
+                  }`}
+                >
+                  {formatFileSize(file.size)}
+                </span>
               </span>
-              <span
-                className={`text-[10px] ${
-                  isActive ? "text-slate-300" : "text-slate-400"
-                }`}
-              >
-                {formatFileSize(file.size)}
-              </span>
+              {file.uploaded_at && (
+                <span
+                  className={`mt-0.5 pl-5 font-mono text-xs tabular-nums ${
+                    isActive ? "text-[#DFBE78]" : "text-[#64748B]"
+                  }`}
+                >
+                  {formatPhtUploadTimestamp(file.uploaded_at)}
+                </span>
+              )}
             </button>
           );
         })}
@@ -130,16 +169,35 @@ export default function AttachmentViewerPane({
 
       {/* Controls */}
       {activeAttachment && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-          <span className="truncate font-medium text-slate-700">
-            {activeAttachment.file_name}
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#DFD7C8] bg-[#FAF7F1] px-3 py-2 text-xs">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div
+              title={activeDisplayName}
+              className="truncate font-mono font-semibold text-[#1B2A4A]"
+            >
+              {activeDisplayName}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#64748B]">
+              {activeAttachment.uploaded_at && (
+                <span className="font-mono tabular-nums">
+                  {formatPhtUploadTimestamp(activeAttachment.uploaded_at)} (PHT)
+                </span>
+              )}
+              {activeAttachment.original_name &&
+                activeAttachment.original_name !== activeDisplayName && (
+                  <span className="truncate">
+                    &bull; Original: {activeAttachment.original_name}
+                  </span>
+                )}
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             {!isPdf && activeUrl && (
               <button
                 type="button"
                 onClick={() => setZoomed((z) => !z)}
-                className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-md border border-[#D8D0C0] bg-white px-2.5 py-1 text-xs font-medium text-[#1B2A4A] hover:bg-[#FAF7F1]"
               >
                 {zoomed ? (
                   <>
@@ -154,12 +212,22 @@ export default function AttachmentViewerPane({
                 )}
               </button>
             )}
+            {activeDownloadUrl && (
+              <a
+                href={activeDownloadUrl}
+                download={activeDisplayName}
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-md border border-[#1B2A4A] bg-[#1B2A4A] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#121D36]"
+              >
+                <Download className="h-3.5 w-3.5 text-[#DFBE78]" />
+                Download
+              </a>
+            )}
             {activeUrl && (
               <a
                 href={activeUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100"
+                className="inline-flex min-h-[44px] items-center gap-1 rounded-md border border-[#D8D0C0] bg-white px-2.5 py-1 text-xs font-medium text-[#1B2A4A] hover:bg-[#FAF7F1]"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
                 Open in New Tab
@@ -183,7 +251,7 @@ export default function AttachmentViewerPane({
               <button
                 type="button"
                 onClick={() => void loadSignedUrl(activeAttachment)}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 Retry Preview
@@ -194,12 +262,13 @@ export default function AttachmentViewerPane({
           <div className="space-y-2 bg-white p-2">
             <iframe
               src={activeUrl}
-              title={activeAttachment?.file_name ?? "PDF Attachment"}
+              title={activeDisplayName || "PDF Attachment"}
               className="h-[360px] w-full rounded-lg border border-slate-200 sm:h-[480px]"
             />
-            <p className="px-1 text-[11px] text-slate-500">
+            <p className="px-1 text-xs text-slate-500">
               If the PDF preview does not display on mobile, tap{" "}
-              <strong>Open in New Tab</strong> above.
+              <strong>Open in New Tab</strong> or <strong>Download</strong>{" "}
+              above.
             </p>
           </div>
         ) : activeUrl ? (
@@ -207,7 +276,7 @@ export default function AttachmentViewerPane({
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={activeUrl}
-              alt={activeAttachment?.file_name ?? "Attachment preview"}
+              alt={activeDisplayName || "Attachment preview"}
               onClick={() => setZoomed((z) => !z)}
               className={
                 zoomed

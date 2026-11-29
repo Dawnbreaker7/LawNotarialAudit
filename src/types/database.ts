@@ -14,9 +14,13 @@ export interface EntryAttachment {
   id: string;
   path: string;
   file_name: string;
+  name?: string;
+  original_name?: string;
   mime_type: string;
+  type?: string;
   size: number;
   uploaded_at: string;
+  file_label?: string;
 }
 
 export type AuditAction =
