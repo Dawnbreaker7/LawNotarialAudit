@@ -15,7 +15,7 @@ interface LoginPageProps {
 export default async function LoginPage({ searchParams }: LoginPageProps) {
   const valid = await getValidSession({ touchLastSeen: false });
   if (valid) {
-    redirect(getDefaultRedirect(valid.branch.role, isSessionApproved(valid)));
+    redirect(getDefaultRedirect(valid.role, isSessionApproved(valid)));
   }
 
   const params = await searchParams;

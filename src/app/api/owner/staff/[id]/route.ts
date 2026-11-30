@@ -8,7 +8,7 @@ import type { OperatingBranchCode } from "@/types/database";
 export const preferredRegion = "sin1";
 
 const STAFF_SAFE_SELECT =
-  "id, branch_id, full_name, username, is_active, created_at, revoked_at";
+  "id, branch_id, full_name, username, role, is_active, created_at, revoked_at";
 
 export async function PATCH(
   request: NextRequest,

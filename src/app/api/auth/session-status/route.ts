@@ -32,7 +32,7 @@ export async function GET() {
   return NextResponse.json({
     active: true,
     isApproved,
-    role: valid.branch.role,
-    redirectTo: getDefaultRedirect(valid.branch.role, isApproved),
+    role: valid.role,
+    redirectTo: getDefaultRedirect(valid.role, isApproved),
   });
 }

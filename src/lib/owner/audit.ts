@@ -87,6 +87,7 @@ export interface AuditBookOption {
 
 export interface AuditFilterParams {
   branch_code?: string;
+  scopedBranchId?: string | null;
   book_id?: string;
   date_from?: string;
   date_to?: string;
@@ -96,6 +97,16 @@ export interface AuditFilterParams {
   page?: number;
   page_size?: number | "all";
 }
+
+const BRANCH_MANAGER_ALLOWED_LOG_ACTIONS = [
+  "CREATE_ENTRY",
+  "EDIT_ENTRY",
+  "APPROVE_ENTRY",
+  "FLAG_ENTRY",
+  "LOGIN_SUCCESS",
+  "LOGIN_BLOCKED_MOBILE",
+  "LOGIN_BLOCKED_MAX_DEVICES",
+] as const;
 
 export interface OwnerAuditResult {
   entries: AuditEntryItem[];
@@ -209,18 +220,31 @@ export async function queryOwnerAuditData(
   filters: AuditFilterParams = {}
 ): Promise<OwnerAuditResult> {
   const supabase = createAdminClient();
+  const scopedBranchId = filters.scopedBranchId?.trim() || null;
+
+  let branchesQuery = supabase
+    .from("branches")
+    .select("id, branch_code, branch_name, role, is_dev")
+    .eq("is_dev", false)
+    .in("branch_code", ["GENSAN", "MALUNGON"]);
+
+  if (scopedBranchId) {
+    branchesQuery = branchesQuery.eq("id", scopedBranchId);
+  }
+
+  let booksQuery = supabase
+    .from("notarial_books")
+    .select(OWNER_AUDIT_BOOK_SELECT)
+    .order("series_year", { ascending: false })
+    .order("book_no", { ascending: false });
+
+  if (scopedBranchId) {
+    booksQuery = booksQuery.eq("branch_id", scopedBranchId);
+  }
 
   const [branchesRes, booksRes, sessionsRes, devicesRes] = await Promise.all([
-    supabase
-      .from("branches")
-      .select("id, branch_code, branch_name, role, is_dev")
-      .eq("is_dev", false)
-      .in("branch_code", ["GENSAN", "MALUNGON"]),
-    supabase
-      .from("notarial_books")
-      .select(OWNER_AUDIT_BOOK_SELECT)
-      .order("series_year", { ascending: false })
-      .order("book_no", { ascending: false }),
+    branchesQuery,
+    booksQuery,
     supabase.from("device_sessions").select("id, device_id"),
     supabase.from("authorized_devices").select("id, device_label"),
   ]);
@@ -320,7 +344,9 @@ export async function queryOwnerAuditData(
   }
 
   const normalizedBranch = filters.branch_code?.trim().toUpperCase();
-  if (normalizedBranch === "GENSAN" || normalizedBranch === "MALUNGON") {
+  if (scopedBranchId) {
+    query = query.eq("branch_id", scopedBranchId);
+  } else if (normalizedBranch === "GENSAN" || normalizedBranch === "MALUNGON") {
     const targetBranchId = branchIdByCode.get(normalizedBranch);
     if (targetBranchId) {
       query = query.eq("branch_id", targetBranchId);
@@ -518,9 +544,11 @@ export async function queryOwnerLogs(options?: {
   target_id?: string;
   action?: string;
   branch_code?: string;
+  scopedBranchId?: string | null;
 }): Promise<EnrichedAuditLog[]> {
   const supabase = createAdminClient();
   const limit = Math.min(Math.max(options?.limit ?? 100, 1), 100);
+  const scopedBranchId = options?.scopedBranchId?.trim() || null;
 
   const [branchesRes, sessionsRes, devicesRes] = await Promise.all([
     supabase.from("branches").select("id, branch_code, branch_name"),
@@ -569,10 +597,23 @@ export async function queryOwnerLogs(options?: {
   if (options?.target_id) {
     query = query.eq("target_id", options.target_id);
   }
-  if (options?.action && options.action !== "ALL" && isAuditAction(options.action)) {
+  if (scopedBranchId) {
+    query = query
+      .eq("branch_id", scopedBranchId)
+      .in("action", [...BRANCH_MANAGER_ALLOWED_LOG_ACTIONS]);
+  }
+  if (
+    options?.action &&
+    options.action !== "ALL" &&
+    isAuditAction(options.action) &&
+    (!scopedBranchId ||
+      BRANCH_MANAGER_ALLOWED_LOG_ACTIONS.includes(
+        options.action as (typeof BRANCH_MANAGER_ALLOWED_LOG_ACTIONS)[number]
+      ))
+  ) {
     query = query.eq("action", options.action);
   }
-  if (options?.branch_code && options.branch_code !== "ALL") {
+  if (!scopedBranchId && options?.branch_code && options.branch_code !== "ALL") {
     const bId = branchIdByCode.get(options.branch_code.toUpperCase());
     if (bId) {
       query = query.eq("branch_id", bId);
@@ -605,8 +646,58 @@ export async function queryOwnerLogs(options?: {
   });
 }
 
-export async function queryOwnerDashboardData(): Promise<OwnerDashboardData> {
+export async function queryOwnerDashboardData(options?: {
+  scopedBranchId?: string | null;
+}): Promise<OwnerDashboardData> {
   const supabase = createAdminClient();
+  const scopedBranchId = options?.scopedBranchId?.trim() || null;
+
+  let branchesQuery = supabase
+    .from("branches")
+    .select("id, branch_code, branch_name, role, is_dev")
+    .eq("is_dev", false)
+    .in("branch_code", ["GENSAN", "MALUNGON"]);
+  let activeBooksQuery = supabase
+    .from("notarial_books")
+    .select(OWNER_AUDIT_BOOK_SELECT)
+    .eq("is_active", true)
+    .order("series_year", { ascending: false })
+    .order("book_no", { ascending: false });
+  let kpiRowsQuery = supabase
+    .from("notarial_entries")
+    .select(
+      "branch_id, notarized_at, amount_paid, payment_type, review_status, notarial_act_type"
+    );
+  let recentEntriesQuery = supabase
+    .from("notarial_entries")
+    .select(OWNER_AUDIT_LIST_SELECT)
+    .order("notarized_at", { ascending: false })
+    .order("entry_number", { ascending: false })
+    .limit(12);
+  let recentLogsQuery = supabase
+    .from("audit_logs")
+    .select(
+      "id, branch_id, session_id, action, target_id, old_data, new_data, created_at"
+    )
+    .order("created_at", { ascending: false })
+    .limit(5);
+  let logsCountQuery = supabase
+    .from("audit_logs")
+    .select("id", { count: "exact", head: true });
+
+  if (scopedBranchId) {
+    branchesQuery = branchesQuery.eq("id", scopedBranchId);
+    activeBooksQuery = activeBooksQuery.eq("branch_id", scopedBranchId);
+    kpiRowsQuery = kpiRowsQuery.eq("branch_id", scopedBranchId);
+    recentEntriesQuery = recentEntriesQuery.eq("branch_id", scopedBranchId);
+    recentLogsQuery = recentLogsQuery
+      .eq("branch_id", scopedBranchId)
+      .in("action", [...BRANCH_MANAGER_ALLOWED_LOG_ACTIONS]);
+    logsCountQuery = logsCountQuery
+      .eq("branch_id", scopedBranchId)
+      .in("action", [...BRANCH_MANAGER_ALLOWED_LOG_ACTIONS]);
+  }
+
   const [
     branchesRes,
     activeBooksRes,
@@ -617,36 +708,12 @@ export async function queryOwnerDashboardData(): Promise<OwnerDashboardData> {
     sessionsRes,
     devicesRes,
   ] = await Promise.all([
-    supabase
-      .from("branches")
-      .select("id, branch_code, branch_name, role, is_dev")
-      .eq("is_dev", false)
-      .in("branch_code", ["GENSAN", "MALUNGON"]),
-    supabase
-      .from("notarial_books")
-      .select(OWNER_AUDIT_BOOK_SELECT)
-      .eq("is_active", true)
-      .order("series_year", { ascending: false })
-      .order("book_no", { ascending: false }),
-    supabase
-      .from("notarial_entries")
-      .select(
-        "branch_id, notarized_at, amount_paid, payment_type, review_status, notarial_act_type"
-      ),
-    supabase
-      .from("notarial_entries")
-      .select(OWNER_AUDIT_LIST_SELECT)
-      .order("notarized_at", { ascending: false })
-      .order("entry_number", { ascending: false })
-      .limit(12),
-    supabase
-      .from("audit_logs")
-      .select(
-        "id, branch_id, session_id, action, target_id, old_data, new_data, created_at"
-      )
-      .order("created_at", { ascending: false })
-      .limit(5),
-    supabase.from("audit_logs").select("id", { count: "exact", head: true }),
+    branchesQuery,
+    activeBooksQuery,
+    kpiRowsQuery,
+    recentEntriesQuery,
+    recentLogsQuery,
+    logsCountQuery,
     supabase.from("device_sessions").select("id, device_id"),
     supabase.from("authorized_devices").select("id, device_label"),
   ]);

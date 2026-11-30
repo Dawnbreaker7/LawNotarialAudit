@@ -5,9 +5,10 @@ import {
   BRANCH_LABELS,
   type AuthorizedDevice,
   type Branch,
-  type BranchRole,
   type DeviceSession,
   type OperatingBranchCode,
+  type SessionRole,
+  type StaffAccountRole,
 } from "@/types/database";
 
 export type PublicBranch = Omit<Branch, "password_hash">;
@@ -37,12 +38,14 @@ export type PublicDevice = Pick<
 >;
 
 export interface ValidSession {
+  role: SessionRole;
   session: PublicSession;
   branch: PublicBranch;
   device: PublicDevice | null;
   branch_user_id: string | null;
   staff_name: string | null;
   staff_username: string | null;
+  staff_role: StaffAccountRole | null;
   is_dev: boolean;
 }
 
@@ -56,7 +59,7 @@ export function getBranchDisplayName(
 }
 
 export function getDefaultRedirect(
-  role: BranchRole,
+  role: SessionRole,
   isApproved: boolean
 ): string {
   if (role === "owner") {
@@ -65,18 +68,21 @@ export function getDefaultRedirect(
   if (!isApproved) {
     return "/pending-approval";
   }
+  if (role === "branch_manager") {
+    return "/owner/dashboard";
+  }
   return "/branch/register";
 }
 
 export function isSessionApproved(valid: ValidSession): boolean {
-  return valid.branch.role === "owner" || Boolean(valid.device?.is_approved);
+  return valid.role === "owner" || Boolean(valid.device?.is_approved);
 }
 
 export function canAccessBranchPortal(valid: ValidSession): boolean {
   if (valid.is_dev || valid.branch.is_dev) {
     return true;
   }
-  return valid.branch.role === "branch" && Boolean(valid.device?.is_approved);
+  return valid.role === "branch" && Boolean(valid.device?.is_approved);
 }
 
 export async function getValidSession(options?: {
@@ -130,7 +136,7 @@ export async function getValidSession(options?: {
     sessionRow.branch_user_id
       ? supabase
           .from("branch_users")
-          .select("id, full_name, username, is_active")
+          .select("id, full_name, username, role, is_active")
           .eq("id", sessionRow.branch_user_id)
           .maybeSingle()
       : Promise.resolve({ data: null, error: null }),
@@ -140,8 +146,8 @@ export async function getValidSession(options?: {
     return null;
   }
 
-  // Enforce instant staff access revocation: if a staff account was revoked or deleted
-  // while still signed in, clear the session cookie and force re-login.
+  // Enforce instant staff access revocation: if a staff/manager account was revoked
+  // or deleted while still signed in, clear the session cookie and force re-login.
   if (sessionRow.branch_user_id) {
     const staffRow = staffResult.data;
     if (!staffRow || !staffRow.is_active) {
@@ -166,8 +172,20 @@ export async function getValidSession(options?: {
 
   const isDev = Boolean(branchRow.is_dev);
   const staffRow = staffResult.data;
+  const staffRole: StaffAccountRole | null = staffRow
+    ? staffRow.role === "branch_manager"
+      ? "branch_manager"
+      : "encoder"
+    : null;
+  const role: SessionRole =
+    branchRow.role === "owner"
+      ? "owner"
+      : staffRole === "branch_manager"
+        ? "branch_manager"
+        : "branch";
 
   return {
+    role,
     session: sessionRow,
     branch: {
       ...branchRow,
@@ -177,6 +195,7 @@ export async function getValidSession(options?: {
     branch_user_id: staffRow?.id ?? null,
     staff_name: staffRow?.full_name ?? null,
     staff_username: staffRow?.username ?? null,
+    staff_role: staffRole,
     is_dev: isDev,
   };
 }

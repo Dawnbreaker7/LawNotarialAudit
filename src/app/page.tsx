@@ -9,6 +9,6 @@ export default async function HomePage() {
     redirect("/login");
   }
   redirect(
-    getDefaultRedirect(valid.branch.role, Boolean(valid.device?.is_approved))
+    getDefaultRedirect(valid.role, Boolean(valid.device?.is_approved))
   );
 }

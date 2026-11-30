@@ -16,7 +16,7 @@ export async function GET(request: NextRequest) {
 
     const sp = request.nextUrl.searchParams;
     const scope = sp.get("scope") === "book" ? "book" : "page";
-    const lockToken = sp.get("lockToken");
+    const lockToken = sp.get("lockToken")?.trim() || null;
     const rawPage = sp.get("page");
     let page: number | undefined;
     if (rawPage) {

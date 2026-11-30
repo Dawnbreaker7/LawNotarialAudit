@@ -19,18 +19,39 @@ import {
   X,
 } from "lucide-react";
 import OwnerBranchesClient from "@/components/OwnerBranchesClient";
+import OwnerSettingsLoading from "@/app/owner/settings/loading";
+import {
+  TAB_CACHE_DEFAULT_TTL_MS,
+  TAB_CACHE_KEYS,
+  TAB_CACHE_STALE_MS,
+  fetchApiJson,
+  fetchWithCache,
+  getCached,
+  invalidateCache,
+  isCacheStale,
+  setCached,
+} from "@/lib/client/tabCache";
 import type { OwnerBranchConfig } from "@/lib/owner/branches";
 import type { OwnerStaffMember, StaffBranchOption } from "@/lib/owner/staff";
+import type { StaffAccountRole } from "@/types/database";
+
+interface StaffSettingsPayload {
+  staff: OwnerStaffMember[];
+  branches: StaffBranchOption[];
+  branchConfigs: OwnerBranchConfig[];
+  permissionError?: boolean;
+}
 
 interface OwnerSettingsClientProps {
-  initialStaff: OwnerStaffMember[];
-  staffBranches: StaffBranchOption[];
-  initialBranches: OwnerBranchConfig[];
+  initialStaff?: OwnerStaffMember[];
+  staffBranches?: StaffBranchOption[];
+  initialBranches?: OwnerBranchConfig[];
   initialPermissionError?: boolean;
 }
 
 type SettingsTab = "staff" | "security";
 type BranchFilterTab = "ALL" | "GENSAN" | "MALUNGON";
+type RoleFilterTab = "ALL" | "branch_manager" | "encoder";
 
 const DATE_FORMATTER = new Intl.DateTimeFormat("en-PH", {
   year: "numeric",
@@ -47,13 +68,33 @@ function formatDate(iso: string | null): string {
 
 export default function OwnerSettingsClient({
   initialStaff,
-  staffBranches,
-  initialBranches,
-  initialPermissionError = false,
+  staffBranches: initialStaffBranches,
+  initialBranches: initialBranchConfigs,
+  initialPermissionError: initialPermErrorProp = false,
 }: OwnerSettingsClientProps) {
+  const hasServerInitial = Boolean(
+    initialStaff && initialStaffBranches && initialBranchConfigs
+  );
+  const [snapshot, setSnapshot] = useState<StaffSettingsPayload | null>(() => {
+    if (initialStaff && initialStaffBranches && initialBranchConfigs) {
+      return setCached(TAB_CACHE_KEYS.staff, {
+        staff: initialStaff,
+        branches: initialStaffBranches,
+        branchConfigs: initialBranchConfigs,
+        permissionError: initialPermErrorProp,
+      });
+    }
+    return getCached<StaffSettingsPayload>(TAB_CACHE_KEYS.staff);
+  });
+
+  const staff = snapshot?.staff ?? [];
+  const staffBranches = snapshot?.branches ?? [];
+  const branchConfigs = snapshot?.branchConfigs ?? [];
+  const permissionError = Boolean(snapshot?.permissionError);
+
   const [activeTab, setActiveTab] = useState<SettingsTab>("staff");
-  const [staff, setStaff] = useState<OwnerStaffMember[]>(initialStaff);
   const [branchFilter, setBranchFilter] = useState<BranchFilterTab>("ALL");
+  const [roleFilter, setRoleFilter] = useState<RoleFilterTab>("ALL");
 
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
@@ -63,6 +104,7 @@ export default function OwnerSettingsClient({
   const [addBranchId, setAddBranchId] = useState<string>(
     staffBranches[0]?.id ?? ""
   );
+  const [addRole, setAddRole] = useState<StaffAccountRole>("encoder");
   const [addFullName, setAddFullName] = useState("");
   const [addUsername, setAddUsername] = useState("");
   const [addPassword, setAddPassword] = useState("");
@@ -89,6 +131,50 @@ export default function OwnerSettingsClient({
     null
   );
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (hasServerInitial) return;
+    const cached = getCached<StaffSettingsPayload>(TAB_CACHE_KEYS.staff);
+    if (cached) {
+      setSnapshot(cached);
+    }
+
+    if (!cached || isCacheStale(TAB_CACHE_KEYS.staff, TAB_CACHE_STALE_MS)) {
+      let cancelled = false;
+      void fetchWithCache(
+        TAB_CACHE_KEYS.staff,
+        () => fetchApiJson<StaffSettingsPayload>("/api/owner/staff"),
+        { force: Boolean(cached), ttlMs: TAB_CACHE_DEFAULT_TTL_MS }
+      )
+        .then((fresh) => {
+          if (!cancelled) {
+            setSnapshot(fresh);
+            setBannerError(null);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!cancelled && !cached) {
+            setBannerError(
+              err instanceof Error
+                ? err.message
+                : "Failed to load branch settings."
+            );
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [hasServerInitial]);
+
+  function updateStaffCache(
+    updater: (prev: StaffSettingsPayload) => StaffSettingsPayload
+  ) {
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      return setCached(TAB_CACHE_KEYS.staff, updater(prev));
+    });
+  }
 
   useEffect(() => {
     const anyModalOpen =
@@ -131,11 +217,15 @@ export default function OwnerSettingsClient({
     let totalRevoked = 0;
     let gensanCount = 0;
     let malungonCount = 0;
+    let managerCount = 0;
+    let encoderCount = 0;
     for (const member of staff) {
       if (member.is_active) totalActive += 1;
       else totalRevoked += 1;
       if (member.branch_code === "GENSAN") gensanCount += 1;
       else if (member.branch_code === "MALUNGON") malungonCount += 1;
+      if (member.role === "branch_manager") managerCount += 1;
+      else encoderCount += 1;
     }
     return {
       total: staff.length,
@@ -143,19 +233,26 @@ export default function OwnerSettingsClient({
       totalRevoked,
       gensanCount,
       malungonCount,
+      managerCount,
+      encoderCount,
     };
   }, [staff]);
 
   const visibleStaff = useMemo(() => {
-    const filtered =
-      branchFilter === "ALL"
-        ? staff
-        : staff.filter((member) => member.branch_code === branchFilter);
+    const filtered = staff.filter((member) => {
+      if (branchFilter !== "ALL" && member.branch_code !== branchFilter) {
+        return false;
+      }
+      if (roleFilter !== "ALL" && member.role !== roleFilter) {
+        return false;
+      }
+      return true;
+    });
     return [...filtered].sort((a, b) => {
       if (a.is_active !== b.is_active) return a.is_active ? -1 : 1;
       return b.created_at.localeCompare(a.created_at);
     });
-  }, [staff, branchFilter]);
+  }, [staff, branchFilter, roleFilter]);
 
   function openAddModal() {
     const preferredBranch =
@@ -166,6 +263,7 @@ export default function OwnerSettingsClient({
         : (staffBranches[0]?.id ?? "");
 
     setAddBranchId(preferredBranch);
+    setAddRole(roleFilter === "branch_manager" ? "branch_manager" : "encoder");
     setAddFullName("");
     setAddUsername("");
     setAddPassword("");
@@ -227,6 +325,7 @@ export default function OwnerSettingsClient({
           full_name: addFullName.trim(),
           username: trimmedAddUsername,
           password: addPassword,
+          role: addRole,
         }),
       });
 
@@ -240,7 +339,12 @@ export default function OwnerSettingsClient({
         return;
       }
 
-      setStaff((prev) => [payload.staff!, ...prev]);
+      updateStaffCache((prev) => ({
+        ...prev,
+        staff: [payload.staff!, ...prev.staff],
+      }));
+      invalidateCache(TAB_CACHE_KEYS.devices);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
       setShowAddModal(false);
       setBannerSuccess(
         `Created account "${payload.staff.username}" (${payload.staff.full_name}) under ${payload.staff.branch_name}.`
@@ -276,11 +380,14 @@ export default function OwnerSettingsClient({
         return;
       }
 
-      setStaff((prev) =>
-        prev.map((item) =>
+      updateStaffCache((prev) => ({
+        ...prev,
+        staff: prev.staff.map((item) =>
           item.id === revokeTarget.id ? payload.staff! : item
-        )
-      );
+        ),
+      }));
+      invalidateCache(TAB_CACHE_KEYS.devices);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
       setBannerSuccess(
         `Access removed for ${payload.staff.full_name} (${payload.staff.username}). Active sessions were signed out immediately.`
       );
@@ -315,9 +422,14 @@ export default function OwnerSettingsClient({
         return;
       }
 
-      setStaff((prev) =>
-        prev.map((item) => (item.id === member.id ? payload.staff! : item))
-      );
+      updateStaffCache((prev) => ({
+        ...prev,
+        staff: prev.staff.map((item) =>
+          item.id === member.id ? payload.staff! : item
+        ),
+      }));
+      invalidateCache(TAB_CACHE_KEYS.devices);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
       setBannerSuccess(
         `Access restored for ${payload.staff.full_name} (${payload.staff.username}).`
       );
@@ -375,6 +487,14 @@ export default function OwnerSettingsClient({
         return;
       }
 
+      updateStaffCache((prev) => ({
+        ...prev,
+        staff: prev.staff.map((item) =>
+          item.id === payload.staff!.id ? payload.staff! : item
+        ),
+      }));
+      invalidateCache(TAB_CACHE_KEYS.devices);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
       setResetTarget(null);
       setBannerSuccess(
         `Password reset for ${payload.staff.full_name} (${payload.staff.username}). Active sessions were cleared.`
@@ -408,7 +528,12 @@ export default function OwnerSettingsClient({
         return;
       }
 
-      setStaff((prev) => prev.filter((item) => item.id !== deleteTarget.id));
+      updateStaffCache((prev) => ({
+        ...prev,
+        staff: prev.staff.filter((item) => item.id !== deleteTarget.id),
+      }));
+      invalidateCache(TAB_CACHE_KEYS.devices);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
       setBannerSuccess(
         `Permanently deleted account "${deleteTarget.username}" (${deleteTarget.full_name}). Historical entries remain intact.`
       );
@@ -419,6 +544,20 @@ export default function OwnerSettingsClient({
     } finally {
       setActionBusyId(null);
     }
+  }
+
+  if (!snapshot) {
+    if (bannerError) {
+      return (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-300 bg-[#FEF2F2] px-4 py-4 text-sm text-[#7F1D1D]"
+        >
+          {bannerError}
+        </div>
+      );
+    }
+    return <OwnerSettingsLoading />;
   }
 
   return (
@@ -477,10 +616,20 @@ export default function OwnerSettingsClient({
       </div>
 
       {activeTab === "security" ? (
-        <OwnerBranchesClient initialBranches={initialBranches} />
+        <OwnerBranchesClient
+          initialBranches={branchConfigs}
+          onBranchesUpdated={(nextConfigs) => {
+            updateStaffCache((prev) => ({
+              ...prev,
+              branchConfigs: nextConfigs,
+            }));
+            invalidateCache(TAB_CACHE_KEYS.devices);
+            invalidateCache(TAB_CACHE_KEYS.dashboard);
+          }}
+        />
       ) : (
         <section className="space-y-5">
-          {initialPermissionError && (
+          {permissionError && (
             <div
               role="alert"
               className="rounded-xl border border-amber-300 bg-[#FFFBEB] p-4 text-sm text-[#78350F]"
@@ -541,57 +690,94 @@ export default function OwnerSettingsClient({
             </div>
           )}
 
-          {/* Toolbar: Branch Filter Pills + Add Account CTA */}
-          <div className="flex flex-col gap-3 rounded-xl border border-[#DFD7C8] bg-white p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-wrap gap-2">
+          {/* Toolbar: Branch & Role Filter Pills + Add Account CTA */}
+          <div className="space-y-3 rounded-xl border border-[#DFD7C8] bg-white p-4 shadow-xs">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    {
+                      value: "ALL",
+                      label: `All Branches (${counts.total})`,
+                    },
+                    {
+                      value: "GENSAN",
+                      label: `GenSan Branch (${counts.gensanCount})`,
+                    },
+                    {
+                      value: "MALUNGON",
+                      label: `Malungon Branch (${counts.malungonCount})`,
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const active = branchFilter === tab.value;
+                  return (
+                    <button
+                      key={tab.value}
+                      type="button"
+                      onClick={() => setBranchFilter(tab.value)}
+                      className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold transition sm:text-sm ${
+                        active
+                          ? "border-[#1B2A4A] bg-[#1B2A4A] text-white shadow-2xs"
+                          : "border-[#DFD7C8] bg-[#FAF7F1] text-[#1B2A4A] hover:bg-[#F4EFE4]"
+                      }`}
+                    >
+                      <Building2
+                        className={`h-4 w-4 ${
+                          active ? "text-[#B48A3E]" : "text-[#64748B]"
+                        }`}
+                      />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={openAddModal}
+                disabled={staffBranches.length === 0 || permissionError}
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#1B2A4A] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#121D36] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+              >
+                <UserPlus className="h-4 w-4 text-[#B48A3E]" />
+                + Add Branch Account
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-t border-[#EAE3D5] pt-3">
+              <span className="text-xs font-semibold uppercase tracking-wide text-[#64748B]">
+                Account Role:
+              </span>
               {(
                 [
+                  { value: "ALL", label: `All (${counts.total})` },
                   {
-                    value: "ALL",
-                    label: `All Branches (${counts.total})`,
+                    value: "branch_manager",
+                    label: `Branch Managers (${counts.managerCount})`,
                   },
                   {
-                    value: "GENSAN",
-                    label: `GenSan Branch (${counts.gensanCount})`,
-                  },
-                  {
-                    value: "MALUNGON",
-                    label: `Malungon Branch (${counts.malungonCount})`,
+                    value: "encoder",
+                    label: `Branch Encoders (${counts.encoderCount})`,
                   },
                 ] as const
               ).map((tab) => {
-                const active = branchFilter === tab.value;
+                const active = roleFilter === tab.value;
                 return (
                   <button
                     key={tab.value}
                     type="button"
-                    onClick={() => setBranchFilter(tab.value)}
-                    className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold transition sm:text-sm ${
+                    onClick={() => setRoleFilter(tab.value)}
+                    className={`inline-flex min-h-[44px] items-center rounded-full border px-3.5 py-1.5 text-xs font-semibold transition sm:min-h-[36px] ${
                       active
-                        ? "border-[#1B2A4A] bg-[#1B2A4A] text-white shadow-2xs"
-                        : "border-[#DFD7C8] bg-[#FAF7F1] text-[#1B2A4A] hover:bg-[#F4EFE4]"
+                        ? "border-[#B48A3E] bg-[#FBF5E8] text-[#1B2A4A]"
+                        : "border-[#DFD7C8] bg-white text-[#64748B] hover:bg-[#FAF7F1] hover:text-[#1B2A4A]"
                     }`}
                   >
-                    <Building2
-                      className={`h-4 w-4 ${
-                        active ? "text-[#B48A3E]" : "text-[#64748B]"
-                      }`}
-                    />
                     {tab.label}
                   </button>
                 );
               })}
             </div>
-
-            <button
-              type="button"
-              onClick={openAddModal}
-              disabled={staffBranches.length === 0 || initialPermissionError}
-              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#1B2A4A] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#121D36] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
-            >
-              <UserPlus className="h-4 w-4 text-[#B48A3E]" />
-              + Add Branch Account
-            </button>
           </div>
 
           {/* Mobile Stacked Cards (< 768px Cover Screen) */}
@@ -627,6 +813,15 @@ export default function OwnerSettingsClient({
                           >
                             {member.branch_name}
                           </span>
+                          {member.role === "branch_manager" ? (
+                            <span className="rounded-full border border-[#B48A3E]/60 bg-[#FBF5E8] px-2.5 py-0.5 text-xs font-semibold text-[#78350F]">
+                              Branch Manager
+                            </span>
+                          ) : (
+                            <span className="rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 text-xs font-medium text-[#475569]">
+                              Branch Encoder
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -710,6 +905,7 @@ export default function OwnerSettingsClient({
                 <tr>
                   <th className="px-4 py-3">Staff Name / Label</th>
                   <th className="px-4 py-3">Username</th>
+                  <th className="px-4 py-3">Role</th>
                   <th className="px-4 py-3">Assigned Branch</th>
                   <th className="px-4 py-3">Status</th>
                   <th className="px-4 py-3">Created / Revoked</th>
@@ -720,7 +916,7 @@ export default function OwnerSettingsClient({
                 {visibleStaff.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-4 py-10 text-center text-sm text-[#64748B]"
                     >
                       No individual staff accounts created yet for this view.
@@ -740,6 +936,17 @@ export default function OwnerSettingsClient({
                           <span className="inline-flex rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 font-mono text-xs font-semibold text-[#1B2A4A]">
                             {member.username}
                           </span>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3.5">
+                          {member.role === "branch_manager" ? (
+                            <span className="inline-flex rounded-full border border-[#B48A3E]/60 bg-[#FBF5E8] px-2.5 py-0.5 text-xs font-semibold text-[#78350F]">
+                              Branch Manager
+                            </span>
+                          ) : (
+                            <span className="inline-flex rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 text-xs font-medium text-[#475569]">
+                              Branch Encoder
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-3.5">
                           <span
@@ -879,6 +1086,49 @@ export default function OwnerSettingsClient({
                   {addError}
                 </div>
               )}
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[#64748B]">
+                  Account Type
+                </label>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        value: "encoder",
+                        title: "Branch Encoder",
+                        desc: "Desktop register entry & uploads",
+                      },
+                      {
+                        value: "branch_manager",
+                        title: "Branch Manager",
+                        desc: "Branch-scoped Dashboard & view-only Audit",
+                      },
+                    ] as const
+                  ).map((option) => {
+                    const selected = addRole === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => setAddRole(option.value)}
+                        className={`min-h-[44px] rounded-lg border px-3 py-2 text-left transition ${
+                          selected
+                            ? "border-[#1B2A4A] bg-[#FBF5E8] text-[#1B2A4A]"
+                            : "border-[#DFD7C8] bg-white text-[#475569] hover:bg-[#FAF7F1]"
+                        }`}
+                      >
+                        <div className="text-xs font-bold text-[#1B2A4A]">
+                          {option.title}
+                        </div>
+                        <div className="mt-0.5 text-xs text-[#64748B]">
+                          {option.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
               <div>
                 <label

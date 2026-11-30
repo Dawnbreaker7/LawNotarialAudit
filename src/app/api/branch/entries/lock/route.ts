@@ -5,7 +5,10 @@ import {
   getBranchDisplayName,
   getValidSession,
 } from "@/lib/auth/session";
-import { MAX_ENTRY_NUMBER } from "@/lib/branch/register";
+import {
+  fetchActiveEntryLocksForBook,
+  MAX_ENTRY_NUMBER,
+} from "@/lib/branch/register";
 
 export const preferredRegion = "sin1";
 
@@ -138,6 +141,15 @@ export async function POST(request: NextRequest) {
         ? result.expires_at
         : new Date(Date.now() + DEFAULT_LOCK_TTL_SECONDS * 1000).toISOString();
 
+    const lockedEntries = await fetchActiveEntryLocksForBook(
+      bookRow.id,
+      {
+        currentLockToken: lockToken,
+        branchUserId: userId,
+      },
+      supabase
+    );
+
     if (!acquired) {
       return NextResponse.json(
         {
@@ -146,6 +158,7 @@ export async function POST(request: NextRequest) {
           locked_by_name: lockedByName,
           expires_at: expiresAt,
           message: `Entry #${entryNumber} is currently being used by ${lockedByName}.`,
+          lockedEntries,
         },
         { status: 423 }
       );
@@ -155,6 +168,7 @@ export async function POST(request: NextRequest) {
       acquired: true,
       locked_by_name: lockedByName,
       expires_at: expiresAt,
+      lockedEntries,
     });
   } catch (err) {
     console.error("POST /api/branch/entries/lock failed:", err);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   BookOpen,
   CheckCircle2,
@@ -9,12 +9,29 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
+import OwnerBooksLoading from "@/app/owner/books/loading";
+import {
+  TAB_CACHE_DEFAULT_TTL_MS,
+  TAB_CACHE_KEYS,
+  TAB_CACHE_STALE_MS,
+  fetchApiJson,
+  fetchWithCache,
+  getCached,
+  invalidateCache,
+  isCacheStale,
+  setCached,
+} from "@/lib/client/tabCache";
 import type { OwnerBookRow, OwnerBranchSummary } from "@/lib/owner/books";
 import type { OperatingBranchCode } from "@/types/database";
 
+interface BooksApiPayload {
+  branches: OwnerBranchSummary[];
+  books: OwnerBookRow[];
+}
+
 interface OwnerBooksClientProps {
-  initialBranches: OwnerBranchSummary[];
-  initialBooks: OwnerBookRow[];
+  initialBranches?: OwnerBranchSummary[];
+  initialBooks?: OwnerBookRow[];
 }
 
 interface EditBookState {
@@ -54,8 +71,17 @@ export default function OwnerBooksClient({
   initialBranches,
   initialBooks,
 }: OwnerBooksClientProps) {
-  const [branches] = useState<OwnerBranchSummary[]>(initialBranches);
-  const [books, setBooks] = useState<OwnerBookRow[]>(initialBooks);
+  const [snapshot, setSnapshot] = useState<BooksApiPayload | null>(() => {
+    if (initialBranches && initialBooks) {
+      return setCached(TAB_CACHE_KEYS.books, {
+        branches: initialBranches,
+        books: initialBooks,
+      });
+    }
+    return getCached<BooksApiPayload>(TAB_CACHE_KEYS.books);
+  });
+  const branches = snapshot?.branches ?? [];
+  const books = snapshot?.books ?? [];
   const [editModal, setEditModal] = useState<EditBookState | null>(null);
   const [createModalBranch, setCreateModalBranch] =
     useState<OperatingBranchCode | null>(null);
@@ -74,12 +100,47 @@ export default function OwnerBooksClient({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  async function refreshBooks() {
-    const res = await fetch("/api/owner/books", { cache: "no-store" });
-    const data = (await res.json()) as { books?: OwnerBookRow[] };
-    if (res.ok && data.books) {
-      setBooks(data.books);
+  useEffect(() => {
+    if (initialBranches && initialBooks) return;
+    const cached = getCached<BooksApiPayload>(TAB_CACHE_KEYS.books);
+    if (cached) {
+      setSnapshot(cached);
     }
+
+    if (!cached || isCacheStale(TAB_CACHE_KEYS.books, TAB_CACHE_STALE_MS)) {
+      let cancelled = false;
+      void fetchWithCache(
+        TAB_CACHE_KEYS.books,
+        () => fetchApiJson<BooksApiPayload>("/api/owner/books"),
+        { force: Boolean(cached), ttlMs: TAB_CACHE_DEFAULT_TTL_MS }
+      )
+        .then((fresh) => {
+          if (!cancelled) {
+            setSnapshot(fresh);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!cancelled && !cached) {
+            setErrorMsg(
+              err instanceof Error
+                ? err.message
+                : "Failed to load notarial books."
+            );
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [initialBranches, initialBooks]);
+
+  async function refreshBooks() {
+    const fresh = await fetchWithCache(
+      TAB_CACHE_KEYS.books,
+      () => fetchApiJson<BooksApiPayload>("/api/owner/books"),
+      { force: true, ttlMs: TAB_CACHE_DEFAULT_TTL_MS }
+    );
+    setSnapshot(fresh);
   }
 
   function openCreateModal(branchCode: OperatingBranchCode) {
@@ -138,6 +199,8 @@ export default function OwnerBooksClient({
 
       setCreateModalBranch(null);
       await refreshBooks();
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
+      invalidateCache(TAB_CACHE_KEYS.auditPrefix);
       setSuccessMsg(
         `Created Book ${newForm.book_no} (Series of ${newForm.series_year}) for ${newForm.branch_code === "GENSAN" ? "GenSan Branch" : "Malungon Branch"}.`
       );
@@ -179,6 +242,8 @@ export default function OwnerBooksClient({
 
       setEditModal(null);
       await refreshBooks();
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
+      invalidateCache(TAB_CACHE_KEYS.auditPrefix);
       setSuccessMsg("Updated book and notary details.");
     } catch {
       setErrorMsg("Network error while updating book.");
@@ -202,13 +267,20 @@ export default function OwnerBooksClient({
         setErrorMsg(data.error ?? "Failed to activate book.");
         return;
       }
-      setBooks((prev) =>
-        prev.map((item) =>
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const nextBooks = prev.books.map((item) =>
           item.branch_code === book.branch_code
             ? { ...item, is_active: item.id === book.id }
             : item
-        )
-      );
+        );
+        return setCached(TAB_CACHE_KEYS.books, {
+          branches: prev.branches,
+          books: nextBooks,
+        });
+      });
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
+      invalidateCache(TAB_CACHE_KEYS.auditPrefix);
       setSuccessMsg(
         `Book ${book.book_no} (Series of ${book.series_year}) is now active for ${book.branch_name}.`
       );
@@ -217,6 +289,20 @@ export default function OwnerBooksClient({
     } finally {
       setBusy(false);
     }
+  }
+
+  if (!snapshot) {
+    if (errorMsg) {
+      return (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-300 bg-red-50 px-4 py-4 text-sm text-red-900"
+        >
+          {errorMsg}
+        </div>
+      );
+    }
+    return <OwnerBooksLoading />;
   }
 
   return (

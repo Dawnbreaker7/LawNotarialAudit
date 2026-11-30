@@ -18,7 +18,7 @@ export default async function BranchRegisterPrintPage({
     redirect("/login");
   }
   if (!canAccessBranchPortal(valid)) {
-    if (valid.branch.role === "branch" && !valid.device?.is_approved) {
+    if (valid.role === "branch" && !valid.device?.is_approved) {
       redirect("/pending-approval");
     }
     redirect("/owner/dashboard");

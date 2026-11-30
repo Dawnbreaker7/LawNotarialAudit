@@ -161,7 +161,92 @@ function findNextAvailable(
 }
 
 const LOCK_TOKEN_STORAGE_KEY = "notarial_entry_lock_token";
+const ACTIVE_ENTRY_STORAGE_PREFIX = "notarial_active_entry:";
 const LOCK_HEARTBEAT_MS = 30_000;
+const LOCK_VISIBILITY_THROTTLE_MS = 5_000;
+
+function getOrCreateTabLockToken(): string {
+  const fallback = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  if (typeof window === "undefined") return fallback;
+  try {
+    let existing = window.sessionStorage.getItem(LOCK_TOKEN_STORAGE_KEY);
+    if (!existing) {
+      existing =
+        typeof crypto !== "undefined" &&
+        typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : fallback;
+      window.sessionStorage.setItem(LOCK_TOKEN_STORAGE_KEY, existing);
+    }
+    return existing;
+  } catch {
+    return fallback;
+  }
+}
+
+function getActiveEntryStorageKey(bookId: string): string {
+  return `${ACTIVE_ENTRY_STORAGE_PREFIX}${bookId}`;
+}
+
+function readSavedActiveEntry(bookId: string): number | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(getActiveEntryStorageKey(bookId));
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) &&
+      parsed >= 1 &&
+      parsed <= MAX_ENTRY_NUMBER
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedActiveEntry(bookId: string, entryNumber: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(
+      getActiveEntryStorageKey(bookId),
+      String(entryNumber)
+    );
+  } catch {
+    // Non-fatal storage error.
+  }
+}
+
+function clearSavedActiveEntry(bookId: string | null | undefined): void {
+  if (typeof window === "undefined" || !bookId) return;
+  try {
+    window.sessionStorage.removeItem(getActiveEntryStorageKey(bookId));
+  } catch {
+    // Non-fatal storage error.
+  }
+}
+
+function cleanupOtherSavedActiveEntries(activeBookId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const keepKey = getActiveEntryStorageKey(activeBookId);
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (
+        key &&
+        key.startsWith(ACTIVE_ENTRY_STORAGE_PREFIX) &&
+        key !== keepKey
+      ) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Non-fatal storage error.
+  }
+}
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const ALLOWED_ATTACHMENT_TYPES = new Set([
@@ -207,6 +292,7 @@ export default function BranchRegisterClient({
   const [lockedEntries, setLockedEntries] = useState<LockedEntrySummary[]>(
     initialSnapshot.lockedEntries ?? []
   );
+  const initialSnapshotRef = useRef(initialSnapshot);
   const lockTokenRef = useRef<string>("");
   const [lockReady, setLockReady] = useState(false);
   const [lockState, setLockState] = useState<EntryLockState>({
@@ -217,6 +303,12 @@ export default function BranchRegisterClient({
     entryNumber: number;
     lockToken: string;
   } | null>(null);
+  const skipAutoAcquireRef = useRef<{
+    bookId: string;
+    entryNumber: number;
+  } | null>(null);
+  const lastLockPingAtRef = useRef<number>(0);
+  const prevBookIdRef = useRef<string | null>(initialSnapshot.book?.id ?? null);
   const lockSeqRef = useRef(0);
   const [isCustomEntryMode, setIsCustomEntryMode] = useState(false);
   const [form, setForm] = useState<EntryFormState>(() =>
@@ -236,6 +328,9 @@ export default function BranchRegisterClient({
   );
   const bookEntriesCacheRef = useRef<NotarialEntry[] | null>(
     initialSnapshot.scope === "book" ? initialSnapshot.entries : null
+  );
+  const bookPrewarmPromiseRef = useRef<Promise<BranchRegisterSnapshot | null> | null>(
+    null
   );
   const hydratedDetailsRef = useRef<Map<string, NotarialEntry>>(
     new Map(
@@ -347,25 +442,6 @@ export default function BranchRegisterClient({
     [usedEntrySet, lockedByOtherSet]
   );
 
-  // Initialize a persistent per-tab lock token inside sessionStorage.
-  useEffect(() => {
-    try {
-      let existing = window.sessionStorage.getItem(LOCK_TOKEN_STORAGE_KEY);
-      if (!existing) {
-        existing =
-          typeof crypto !== "undefined" &&
-          typeof crypto.randomUUID === "function"
-            ? crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        window.sessionStorage.setItem(LOCK_TOKEN_STORAGE_KEY, existing);
-      }
-      lockTokenRef.current = existing;
-    } catch {
-      lockTokenRef.current = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    }
-    setLockReady(true);
-  }, []);
-
   const releaseEntryLockRequest = useCallback(
     async (bookId: string, entryNumber: number, lockToken: string) => {
       try {
@@ -393,7 +469,8 @@ export default function BranchRegisterClient({
       entryNumber: number,
       lockToken: string,
       seq: number
-    ) => {
+    ): Promise<boolean> => {
+      lastLockPingAtRef.current = Date.now();
       try {
         const res = await fetch("/api/branch/entries/lock", {
           method: "POST",
@@ -409,22 +486,30 @@ export default function BranchRegisterClient({
           acquired?: boolean;
           locked_by_name?: string;
           expires_at?: string;
+          lockedEntries?: LockedEntrySummary[];
         };
 
-        if (seq !== lockSeqRef.current) return;
+        if (seq !== lockSeqRef.current) return false;
+
+        if (Array.isArray(payload.lockedEntries)) {
+          setLockedEntries(payload.lockedEntries);
+        }
 
         if (res.ok && payload.acquired) {
           heldLockRef.current = { bookId, entryNumber, lockToken };
+          writeSavedActiveEntry(bookId, entryNumber);
           setLockState({
             status: "acquired",
             entryNumber,
             lockedByName: payload.locked_by_name ?? "Your Account",
             expiresAt: payload.expires_at ?? "",
           });
-          setLockedEntries((prev) =>
-            prev.filter((item) => item.entry_number !== entryNumber)
-          );
-          return;
+          if (!Array.isArray(payload.lockedEntries)) {
+            setLockedEntries((prev) =>
+              prev.filter((item) => item.entry_number !== entryNumber)
+            );
+          }
+          return true;
         }
 
         if (res.status === 423 || payload.acquired === false) {
@@ -436,26 +521,90 @@ export default function BranchRegisterClient({
             lockedByName: holderName,
             expiresAt: payload.expires_at,
           });
-          setLockedEntries((prev) => {
-            const without = prev.filter(
-              (item) => item.entry_number !== entryNumber
-            );
-            return [
-              ...without,
-              {
-                entry_number: entryNumber,
-                locked_by_name: holderName,
-                is_own_lock: false,
-              },
-            ].sort((a, b) => a.entry_number - b.entry_number);
-          });
+          if (!Array.isArray(payload.lockedEntries)) {
+            setLockedEntries((prev) => {
+              const without = prev.filter(
+                (item) => item.entry_number !== entryNumber
+              );
+              return [
+                ...without,
+                {
+                  entry_number: entryNumber,
+                  locked_by_name: holderName,
+                  expires_at: payload.expires_at,
+                  is_own_lock: false,
+                },
+              ].sort((a, b) => a.entry_number - b.entry_number);
+            });
+          }
         }
+        return false;
       } catch {
         // Non-fatal network hiccup; keep current UI responsive.
+        return false;
       }
     },
     []
   );
+
+  // Clear saved active entry for previous book if active book changes client-side.
+  useEffect(() => {
+    const currentBookId = snapshot.book?.id ?? null;
+    if (prevBookIdRef.current && prevBookIdRef.current !== currentBookId) {
+      clearSavedActiveEntry(prevBookIdRef.current);
+    }
+    prevBookIdRef.current = currentBookId;
+  }, [snapshot.book?.id]);
+
+  // Initialize persistent per-tab lock token and restore self-locked entry on reload when needed.
+  useEffect(() => {
+    let cancelled = false;
+    const lockToken = getOrCreateTabLockToken();
+    lockTokenRef.current = lockToken;
+
+    const initialSnap = initialSnapshotRef.current;
+    const bookId = initialSnap.book?.id;
+    if (bookId) {
+      cleanupOtherSavedActiveEntries(bookId);
+      const savedEntry = readSavedActiveEntry(bookId);
+      const flaggedAsOtherInSsr =
+        savedEntry !== null &&
+        !initialSnap.usedEntryNumbers.includes(savedEntry) &&
+        initialSnap.lockedEntries.some(
+          (item) => item.entry_number === savedEntry && !item.is_own_lock
+        );
+
+      if (flaggedAsOtherInSsr && savedEntry !== null) {
+        const seq = ++lockSeqRef.current;
+        setLockState({ status: "acquiring", entryNumber: savedEntry });
+        void acquireEntryLockRequest(bookId, savedEntry, lockToken, seq).then(
+          (acquired) => {
+            if (cancelled) return;
+            if (acquired) {
+              skipAutoAcquireRef.current = { bookId, entryNumber: savedEntry };
+              setForm((prev) => ({
+                ...prev,
+                entry_number: String(savedEntry),
+                page_no: String(getPageForEntry(savedEntry)),
+              }));
+            } else {
+              clearSavedActiveEntry(bookId);
+            }
+            setLockReady(true);
+          }
+        );
+
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+
+    setLockReady(true);
+    return () => {
+      cancelled = true;
+    };
+  }, [acquireEntryLockRequest]);
 
   // Acquire/switch live lock whenever active entry_number changes.
   useEffect(() => {
@@ -491,6 +640,15 @@ export default function BranchRegisterClient({
       return;
     }
 
+    if (
+      skipAutoAcquireRef.current &&
+      skipAutoAcquireRef.current.bookId === bookId &&
+      skipAutoAcquireRef.current.entryNumber === parsedEntryNumber
+    ) {
+      skipAutoAcquireRef.current = null;
+      return;
+    }
+
     const seq = ++lockSeqRef.current;
     setLockState((prev) =>
       prev.status === "acquired" && prev.entryNumber === parsedEntryNumber
@@ -510,7 +668,7 @@ export default function BranchRegisterClient({
     releaseEntryLockRequest,
   ]);
 
-  // 30-second heartbeat to keep active lock alive while encoder works on the form.
+  // 30-second heartbeat + throttled visibilitychange renewal to keep own lock alive & sync peer locks.
   useEffect(() => {
     if (!lockReady || !snapshot.book?.id || snapshot.isBookFull) return;
     const bookId = snapshot.book.id;
@@ -525,19 +683,37 @@ export default function BranchRegisterClient({
       return;
     }
 
-    const timer = window.setInterval(() => {
-      if (!heldLockRef.current) return;
-      if (
-        heldLockRef.current.bookId !== bookId ||
-        heldLockRef.current.entryNumber !== parsedEntryNumber
-      ) {
-        return;
+    function sendHeartbeat(requireHeld: boolean) {
+      if (requireHeld) {
+        if (!heldLockRef.current) return;
+        if (
+          heldLockRef.current.bookId !== bookId ||
+          heldLockRef.current.entryNumber !== parsedEntryNumber
+        ) {
+          return;
+        }
       }
       const seq = lockSeqRef.current;
       void acquireEntryLockRequest(bookId, parsedEntryNumber, lockToken, seq);
+    }
+
+    const timer = window.setInterval(() => {
+      sendHeartbeat(true);
     }, LOCK_HEARTBEAT_MS);
 
-    return () => window.clearInterval(timer);
+    function handleVisibilityChange() {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastLockPingAtRef.current < LOCK_VISIBILITY_THROTTLE_MS) {
+        return;
+      }
+      sendHeartbeat(false);
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [
     lockReady,
     snapshot.book?.id,
@@ -1083,6 +1259,7 @@ export default function BranchRegisterClient({
 
       heldLockRef.current = null;
       const createdEntry = payload.entry;
+      clearSavedActiveEntry(createdEntry.book_id);
       const createdNumber = createdEntry.entry_number;
       const nextUsedList = usedEntryNumbers.includes(createdNumber)
         ? usedEntryNumbers
@@ -1221,11 +1398,10 @@ export default function BranchRegisterClient({
 
       setLoadingEntries(true);
       try {
-        const tokenParam = lockTokenRef.current
-          ? `&lockToken=${encodeURIComponent(lockTokenRef.current)}`
-          : "";
+        const token = lockTokenRef.current || getOrCreateTabLockToken();
+        lockTokenRef.current = token;
         const res = await fetch(
-          `/api/branch/register?scope=page&page=${targetPage}${tokenParam}`,
+          `/api/branch/register?scope=page&page=${targetPage}&lockToken=${encodeURIComponent(token)}`,
           { cache: "no-store" }
         );
         if (res.ok) {
@@ -1263,22 +1439,18 @@ export default function BranchRegisterClient({
 
     setLoadingEntries(true);
     try {
-      const tokenParam = lockTokenRef.current
-        ? `&lockToken=${encodeURIComponent(lockTokenRef.current)}`
-        : "";
-      const res = await fetch(`/api/branch/register?scope=book${tokenParam}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
-        const nextSnap = (await res.json()) as BranchRegisterSnapshot;
-        // Merge any already-hydrated entry attachments from cache
-        const merged = nextSnap.entries.map(
-          (item) => hydratedDetailsRef.current.get(item.id) ?? item
-        );
-        bookEntriesCacheRef.current = merged;
-        setSnapshot({ ...nextSnap, entries: merged });
+      const nextSnap = await prewarmEntireBook();
+      if (nextSnap && bookEntriesCacheRef.current) {
+        setSnapshot({ ...nextSnap, entries: bookEntriesCacheRef.current });
         setUsedEntryNumbers(nextSnap.usedEntryNumbers);
         setLockedEntries(nextSnap.lockedEntries ?? []);
+      } else if (bookEntriesCacheRef.current) {
+        setSnapshot((prev) => ({
+          ...prev,
+          scope: "book",
+          loadedPageNo: null,
+          entries: bookEntriesCacheRef.current!,
+        }));
       } else {
         setSummaryScope(snapshot.scope);
       }
@@ -1351,6 +1523,81 @@ export default function BranchRegisterClient({
     }
   }
 
+  const prewarmEntireBook = useCallback(async () => {
+    if (!snapshot.book) return null;
+    if (bookEntriesCacheRef.current) return null;
+    if (bookPrewarmPromiseRef.current) {
+      return bookPrewarmPromiseRef.current;
+    }
+
+    const promise = (async (): Promise<BranchRegisterSnapshot | null> => {
+      try {
+        const token = lockTokenRef.current || getOrCreateTabLockToken();
+        lockTokenRef.current = token;
+        const res = await fetch(
+          `/api/branch/register?scope=book&lockToken=${encodeURIComponent(token)}`,
+          {
+            cache: "no-store",
+          }
+        );
+        if (!res.ok) return null;
+        const nextSnap = (await res.json()) as BranchRegisterSnapshot;
+
+        const byId = new Map<string, NotarialEntry>();
+        for (const item of nextSnap.entries) {
+          byId.set(item.id, hydratedDetailsRef.current.get(item.id) ?? item);
+        }
+        // Merge any locally uploaded entries cached after the request began
+        for (const cachedPageEntries of pageCacheRef.current.values()) {
+          for (const localEntry of cachedPageEntries) {
+            if (!byId.has(localEntry.id)) {
+              byId.set(localEntry.id, localEntry);
+            }
+          }
+        }
+        const merged = Array.from(byId.values()).sort(
+          (a, b) => b.entry_number - a.entry_number
+        );
+        bookEntriesCacheRef.current = merged;
+        return { ...nextSnap, entries: merged };
+      } catch {
+        return null;
+      } finally {
+        bookPrewarmPromiseRef.current = null;
+      }
+    })();
+
+    bookPrewarmPromiseRef.current = promise;
+    return promise;
+  }, [snapshot.book]);
+
+  // Quietly pre-warm the Entire Book list in the background after initial page load.
+  useEffect(() => {
+    if (!snapshot.book || bookEntriesCacheRef.current) return;
+    let cancelled = false;
+    const run = () => {
+      if (!cancelled) {
+        void prewarmEntireBook();
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      if (
+        "requestIdleCallback" in window &&
+        typeof window.requestIdleCallback === "function"
+      ) {
+        window.requestIdleCallback(run, { timeout: 1500 });
+      } else {
+        run();
+      }
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [snapshot.book, prewarmEntireBook]);
+
   function handleResetEntryFilters() {
     setStatusFilter("ALL");
     setPageFilter("ALL");
@@ -1389,6 +1636,8 @@ export default function BranchRegisterClient({
             <button
               type="button"
               onClick={() => setActiveTab("entries")}
+              onMouseEnter={() => void prewarmEntireBook()}
+              onFocus={() => void prewarmEntireBook()}
               aria-current={activeTab === "entries" ? "page" : undefined}
               className={`inline-flex min-h-[44px] flex-wrap items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition sm:text-sm ${
                 activeTab === "entries"
@@ -1665,6 +1914,9 @@ export default function BranchRegisterClient({
                     type="button"
                     role="radio"
                     aria-checked={summaryScope === "book"}
+                    onMouseEnter={() => void prewarmEntireBook()}
+                    onFocus={() => void prewarmEntireBook()}
+                    onPointerDown={() => void prewarmEntireBook()}
                     onClick={() => handleScopeChange("book")}
                     className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
                       summaryScope === "book"

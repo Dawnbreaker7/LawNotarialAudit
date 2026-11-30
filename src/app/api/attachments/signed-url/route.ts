@@ -61,7 +61,7 @@ export async function POST(request: Request) {
       );
     }
 
-    if (valid.branch.role === "branch") {
+    if (valid.role !== "owner") {
       const branchPrefix = `${valid.branch.branch_code}/`;
       if (!path.startsWith(branchPrefix)) {
         return NextResponse.json(

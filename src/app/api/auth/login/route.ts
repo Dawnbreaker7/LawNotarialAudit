@@ -17,6 +17,8 @@ import type {
   AuthorizedDevice,
   Branch,
   BranchCode,
+  SessionRole,
+  StaffAccountRole,
 } from "@/types/database";
 
 export const preferredRegion = "sin1";
@@ -49,6 +51,7 @@ export async function POST(request: NextRequest) {
       full_name: string;
       username: string;
       password_hash: string;
+      role: string | null;
       is_active: boolean;
     } | null = null;
 
@@ -80,7 +83,9 @@ export async function POST(request: NextRequest) {
       // 2. Check individual per-branch staff accounts (branch_users).
       const { data: staffUser, error: staffError } = await supabase
         .from("branch_users")
-        .select("id, branch_id, full_name, username, password_hash, is_active")
+        .select(
+          "id, branch_id, full_name, username, password_hash, role, is_active"
+        )
         .eq("username", identifier)
         .maybeSingle();
 
@@ -158,11 +163,24 @@ export async function POST(request: NextRequest) {
 
     const deviceInfo = parseUserAgent(request.headers.get("user-agent"));
     const ipAddress = getClientIp(request.headers);
-    const isOwner = branch.role === "owner";
+    const staffRole: StaffAccountRole | null = matchedStaffUser
+      ? matchedStaffUser.role === "branch_manager"
+        ? "branch_manager"
+        : "encoder"
+      : null;
+    const effectiveRole: SessionRole =
+      branch.role === "owner"
+        ? "owner"
+        : staffRole === "branch_manager"
+          ? "branch_manager"
+          : "branch";
+    const isOwner = effectiveRole === "owner";
+    const isBranchManager = effectiveRole === "branch_manager";
 
-    // Layer 1: Mobile Guard strictly for operating branch accounts
+    // Layer 1: Mobile Guard strictly for operating branch encoder accounts
+    // (Owner & Branch Manager may sign in from both desktop and mobile/foldable devices).
     if (
-      branch.role === "branch" &&
+      effectiveRole === "branch" &&
       deviceInfo.device_type !== "desktop" &&
       !branch.allow_mobile_login
     ) {
@@ -237,7 +255,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (!device) {
-      if (!isOwner) {
+      if (!isOwner && !isBranchManager) {
         const { count: approvedCountRaw, error: countError } = await supabase
           .from("authorized_devices")
           .select("id", { count: "exact", head: true })
@@ -278,11 +296,14 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      const isApproved = isOwner ? true : !branch.require_device_approval;
+      const isApproved =
+        isOwner || isBranchManager ? true : !branch.require_device_approval;
       const deviceLabel = isOwner
         ? `${branch.is_dev ? "DEV Sandbox" : "Owner"} • ${deviceInfo.os_name} (${deviceInfo.browser_name})`
         : matchedStaffUser
-          ? `${matchedStaffUser.full_name} • ${deviceInfo.os_name} (${deviceInfo.browser_name})`
+          ? isBranchManager
+            ? `${matchedStaffUser.full_name} (Manager) • ${deviceInfo.os_name} (${deviceInfo.browser_name})`
+            : `${matchedStaffUser.full_name} • ${deviceInfo.os_name} (${deviceInfo.browser_name})`
           : `${deviceInfo.os_name} (${deviceInfo.browser_name})`;
 
       rawDeviceTokenToSet = generateRandomToken();
@@ -351,6 +372,7 @@ export async function POST(request: NextRequest) {
         branch_name: branch.branch_name,
         is_dev: Boolean(branch.is_dev),
         branch_user_id: matchedStaffUser?.id ?? null,
+        staff_role: staffRole,
         staff_username: matchedStaffUser?.username ?? null,
         staff_name: matchedStaffUser?.full_name ?? null,
         device_label: device.device_label,
@@ -363,7 +385,7 @@ export async function POST(request: NextRequest) {
     });
 
     const redirectTo = getDefaultRedirect(
-      branch.role,
+      effectiveRole,
       isOwner ? true : device.is_approved
     );
 

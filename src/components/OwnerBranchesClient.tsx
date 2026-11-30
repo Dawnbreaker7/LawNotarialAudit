@@ -14,6 +14,7 @@ import type { OwnerBranchConfig } from "@/lib/owner/branches";
 
 interface OwnerBranchesClientProps {
   initialBranches: OwnerBranchConfig[];
+  onBranchesUpdated?: (branches: OwnerBranchConfig[]) => void;
 }
 
 interface BranchDraft {
@@ -25,6 +26,7 @@ interface BranchDraft {
 
 export default function OwnerBranchesClient({
   initialBranches,
+  onBranchesUpdated,
 }: OwnerBranchesClientProps) {
   const [branches, setBranches] =
     useState<OwnerBranchConfig[]>(initialBranches);
@@ -87,16 +89,18 @@ export default function OwnerBranchesClient({
         return;
       }
 
-      setBranches((prev) =>
-        prev.map((b) =>
+      setBranches((prev) => {
+        const next = prev.map((b) =>
           b.id === branch.id
             ? {
                 ...b,
                 ...data.branch,
               }
             : b
-        )
-      );
+        );
+        onBranchesUpdated?.(next);
+        return next;
+      });
       setDrafts((prev) => ({
         ...prev,
         [branch.id]: {

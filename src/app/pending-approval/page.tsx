@@ -18,7 +18,7 @@ export default async function PendingApprovalPage() {
 
   const isApproved = isSessionApproved(valid);
   if (isApproved) {
-    redirect(getDefaultRedirect(valid.branch.role, true));
+    redirect(getDefaultRedirect(valid.role, true));
   }
 
   const branchDisplay = getBranchDisplayName(valid.branch);

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getValidSession } from "@/lib/auth/session";
+import { requireApprovedOwnerApi } from "@/lib/owner/auth";
 import { fetchOwnerDevicesSnapshot } from "@/lib/owner/devices";
 
 export const preferredRegion = "sin1";
@@ -21,24 +21,9 @@ async function broadcastEvent(
   }
 }
 
-async function requireApprovedOwner() {
-  const valid = await getValidSession();
-  if (!valid) {
-    return {
-      error: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
-    };
-  }
-  if (valid.branch.role !== "owner") {
-    return {
-      error: NextResponse.json({ error: "Forbidden" }, { status: 403 }),
-    };
-  }
-  return { valid };
-}
-
 export async function GET() {
   try {
-    const auth = await requireApprovedOwner();
+    const auth = await requireApprovedOwnerApi();
     if ("error" in auth && auth.error) {
       return auth.error;
     }
@@ -60,7 +45,7 @@ export async function GET() {
 
 export async function PATCH(request: NextRequest) {
   try {
-    const auth = await requireApprovedOwner();
+    const auth = await requireApprovedOwnerApi();
     if ("error" in auth && auth.error) {
       return auth.error;
     }
@@ -205,7 +190,7 @@ export async function PATCH(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const auth = await requireApprovedOwner();
+    const auth = await requireApprovedOwnerApi();
     if ("error" in auth && auth.error) {
       return auth.error;
     }
@@ -289,7 +274,7 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const auth = await requireApprovedOwner();
+    const auth = await requireApprovedOwnerApi();
     if ("error" in auth && auth.error) {
       return auth.error;
     }

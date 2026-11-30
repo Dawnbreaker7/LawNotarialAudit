@@ -21,12 +21,26 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
+import OwnerAuditLoading from "@/app/owner/audit/loading";
 import AttachmentViewerPane from "@/components/AttachmentViewerPane";
+import { useOwnerSession } from "@/components/OwnerSessionContext";
 import {
   AttachmentSkeleton,
   EntryListSkeleton,
   TableRowsSkeleton,
 } from "@/components/Skeletons";
+import {
+  TAB_CACHE_DEFAULT_TTL_MS,
+  TAB_CACHE_KEYS,
+  TAB_CACHE_STALE_MS,
+  buildAuditCacheKey,
+  fetchApiJson,
+  fetchWithCache,
+  getCached,
+  invalidateCache,
+  isCacheStale,
+  setCached,
+} from "@/lib/client/tabCache";
 import type {
   AuditBookOption,
   AuditEntryItem,
@@ -45,7 +59,7 @@ const NOTARIAL_ACT_TYPES = [
 ] as const;
 
 interface OwnerAuditClientProps {
-  initialData: OwnerAuditResult;
+  initialData?: OwnerAuditResult;
   initialBranchCode?: string;
   initialStatus?: string;
   initialPaymentType?: string;
@@ -53,6 +67,8 @@ interface OwnerAuditClientProps {
   initialDateTo?: string;
   initialReviewId?: string;
   initialReviewEntry?: AuditEntryItem | null;
+  isReadOnly?: boolean;
+  lockedBranchName?: string;
 }
 
 function renderAuditPaymentBadge(paymentType: PaymentType) {
@@ -187,26 +203,101 @@ export default function OwnerAuditClient({
   initialDateTo = "",
   initialReviewId,
   initialReviewEntry = null,
+  isReadOnly: isReadOnlyProp,
+  lockedBranchName: lockedBranchNameProp,
 }: OwnerAuditClientProps) {
-  const initialReviewTarget = initialReviewId
-    ? (initialReviewEntry ??
-        initialData.entries.find((item) => item.id === initialReviewId) ??
-        null)
-    : null;
+  const session = useOwnerSession();
+  const isReadOnly = isReadOnlyProp ?? session.role === "branch_manager";
+  const effectiveInitialBranch = isReadOnly
+    ? session.branch_code === "MALUNGON"
+      ? "MALUNGON"
+      : "GENSAN"
+    : initialBranchCode;
+  const effectiveLockedBranchName =
+    lockedBranchNameProp ??
+    (isReadOnly
+      ? session.branch_name
+      : effectiveInitialBranch === "MALUNGON"
+        ? "Malungon Branch"
+        : "GenSan Branch");
 
-  const [entries, setEntries] = useState<AuditEntryItem[]>(initialData.entries);
-  const [books] = useState<AuditBookOption[]>(initialData.books);
-  const [totals, setTotals] = useState<AuditTotals>(initialData.totals);
-  const [page, setPage] = useState<number>(initialData.page ?? 1);
-  const [pageSize] = useState<number>(initialData.pageSize ?? 25);
+  const initialCacheParams = new URLSearchParams();
+  if (
+    !isReadOnly &&
+    effectiveInitialBranch &&
+    effectiveInitialBranch !== "ALL"
+  ) {
+    initialCacheParams.set("branch_code", effectiveInitialBranch);
+  }
+  if (initialStatus && initialStatus !== "ALL") {
+    initialCacheParams.set("status", initialStatus);
+  }
+  if (initialPaymentType && initialPaymentType !== "ALL") {
+    initialCacheParams.set("payment_type", initialPaymentType);
+  }
+  if (initialDateFrom) initialCacheParams.set("date_from", initialDateFrom);
+  if (initialDateTo) initialCacheParams.set("date_to", initialDateTo);
+  initialCacheParams.set("page", "1");
+  initialCacheParams.set("page_size", "25");
+  const initialCacheKey = buildAuditCacheKey(initialCacheParams);
+
+  const [initialSeed] = useState<OwnerAuditResult | null>(() => {
+    if (initialData) {
+      return setCached(initialCacheKey, initialData);
+    }
+    return getCached<OwnerAuditResult>(initialCacheKey);
+  });
+
+  const initialReviewTarget =
+    !isReadOnly && initialReviewId
+      ? (initialReviewEntry ??
+          initialSeed?.entries.find((item) => item.id === initialReviewId) ??
+          null)
+      : null;
+
+  const [auditReady, setAuditReady] = useState<boolean>(Boolean(initialSeed));
+  const [entries, setEntries] = useState<AuditEntryItem[]>(
+    initialSeed?.entries ?? []
+  );
+  const [books, setBooks] = useState<AuditBookOption[]>(
+    initialSeed?.books ?? []
+  );
+  const [totals, setTotals] = useState<AuditTotals>(
+    initialSeed?.totals ?? {
+      total_entries: 0,
+      total_amount_paid: 0,
+      full_count: 0,
+      full_amount_paid: 0,
+      partial_count: 0,
+      partial_amount_paid: 0,
+      gensan: {
+        total_entries: 0,
+        total_amount_paid: 0,
+        full_count: 0,
+        full_amount_paid: 0,
+        partial_count: 0,
+        partial_amount_paid: 0,
+      },
+      malungon: {
+        total_entries: 0,
+        total_amount_paid: 0,
+        full_count: 0,
+        full_amount_paid: 0,
+        partial_count: 0,
+        partial_amount_paid: 0,
+      },
+    }
+  );
+  const [page, setPage] = useState<number>(initialSeed?.page ?? 1);
+  const [pageSize] = useState<number>(initialSeed?.pageSize ?? 25);
   const [totalCount, setTotalCount] = useState<number>(
-    initialData.totalCount ?? initialData.entries.length
+    initialSeed?.totalCount ?? initialSeed?.entries.length ?? 0
   );
   const [totalPages, setTotalPages] = useState<number>(
-    initialData.totalPages ?? 1
+    initialSeed?.totalPages ?? 1
   );
 
-  const [branchCode, setBranchCode] = useState(initialBranchCode);
+  const [branchCode, setBranchCode] = useState(effectiveInitialBranch);
   const [bookId, setBookId] = useState("ALL");
   const [reviewStatus, setReviewStatus] = useState(initialStatus);
   const [paymentTypeFilter, setPaymentTypeFilter] = useState(initialPaymentType);
@@ -246,6 +337,77 @@ export default function OwnerAuditClient({
   const [historyLogs, setHistoryLogs] = useState<EnrichedAuditLog[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
 
+  // Initial SWR hydration + optional review_id fetch (non-blocking page load)
+  useEffect(() => {
+    if (initialData) return;
+
+    const cached = getCached<OwnerAuditResult>(initialCacheKey);
+    if (cached) {
+      setEntries(cached.entries);
+      setBooks(cached.books);
+      setTotals(cached.totals);
+      setPage(cached.page ?? 1);
+      setTotalCount(cached.totalCount ?? cached.entries.length);
+      setTotalPages(cached.totalPages ?? 1);
+      setAuditReady(true);
+    }
+
+    let cancelled = false;
+    if (!cached || isCacheStale(initialCacheKey, TAB_CACHE_STALE_MS)) {
+      void fetchWithCache(
+        initialCacheKey,
+        () =>
+          fetchApiJson<OwnerAuditResult>(
+            `/api/owner/audit?${initialCacheParams.toString()}`
+          ),
+        { force: Boolean(cached), ttlMs: TAB_CACHE_DEFAULT_TTL_MS }
+      )
+        .then((fresh) => {
+          if (cancelled) return;
+          setEntries(fresh.entries);
+          setBooks(fresh.books);
+          setTotals(fresh.totals);
+          setPage(fresh.page ?? 1);
+          setTotalCount(fresh.totalCount ?? fresh.entries.length);
+          setTotalPages(fresh.totalPages ?? 1);
+          setAuditReady(true);
+          setErrorMsg(null);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled && !cached) {
+            setErrorMsg(
+              err instanceof Error
+                ? err.message
+                : "Failed to load master audit data."
+            );
+            setAuditReady(true);
+          }
+        });
+    }
+
+    if (!isReadOnly && initialReviewId && !initialReviewTarget) {
+      setReviewAttachmentsLoading(true);
+      void fetch(`/api/owner/entries/${encodeURIComponent(initialReviewId)}`, {
+        cache: "no-store",
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((payload: { entry?: AuditEntryItem } | null) => {
+          if (cancelled || !payload?.entry) return;
+          hydratedEntryCacheRef.current.set(payload.entry.id, payload.entry);
+          setReviewEntry(payload.entry);
+          setReviewNotesInput(payload.entry.review_notes ?? "");
+        })
+        .finally(() => {
+          if (!cancelled) setReviewAttachmentsLoading(false);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Debounced live search (300ms) for instant Master Audit lookup.
   useEffect(() => {
     if (isInitialSearchMountRef.current) {
@@ -270,7 +432,9 @@ export default function OwnerAuditClient({
     page?: number;
     page_size?: number | "all";
   }): URLSearchParams {
-    const nextBranch = overrides?.branch_code ?? branchCode;
+    const nextBranch = isReadOnly
+      ? initialBranchCode
+      : (overrides?.branch_code ?? branchCode);
     const nextBook = overrides?.book_id ?? bookId;
     const nextStatus = overrides?.status ?? reviewStatus;
     const nextPaymentType = overrides?.payment_type ?? paymentTypeFilter;
@@ -281,7 +445,7 @@ export default function OwnerAuditClient({
     const nextPageSize = overrides?.page_size ?? pageSize;
 
     const params = new URLSearchParams();
-    if (nextBranch && nextBranch !== "ALL") {
+    if (!isReadOnly && nextBranch && nextBranch !== "ALL") {
       params.set("branch_code", nextBranch);
     }
     if (nextBook && nextBook !== "ALL") {
@@ -324,20 +488,41 @@ export default function OwnerAuditClient({
         page_size: pageSize,
       });
 
+      const cacheKey = buildAuditCacheKey(params);
+      const cached = getCached<OwnerAuditResult>(cacheKey);
+      if (cached) {
+        setEntries(cached.entries);
+        setBooks(cached.books);
+        setTotals(cached.totals);
+        setPage(cached.page ?? 1);
+        setTotalCount(cached.totalCount ?? cached.entries.length);
+        setTotalPages(cached.totalPages ?? 1);
+        setAuditReady(true);
+        if (!isCacheStale(cacheKey, TAB_CACHE_STALE_MS)) {
+          setLoading(false);
+          return;
+        }
+      }
+
       const res = await fetch(`/api/owner/audit?${params.toString()}`, {
         cache: "no-store",
         signal: controller.signal,
       });
       const data = (await res.json()) as OwnerAuditResult & { error?: string };
       if (!res.ok) {
-        setErrorMsg(data.error ?? "Failed to filter audit entries.");
+        if (!cached) {
+          setErrorMsg(data.error ?? "Failed to filter audit entries.");
+        }
         return;
       }
+      setCached(cacheKey, data);
       setEntries(data.entries);
+      setBooks(data.books);
       setTotals(data.totals);
       setPage(data.page ?? 1);
       setTotalCount(data.totalCount ?? data.entries.length);
       setTotalPages(data.totalPages ?? 1);
+      setAuditReady(true);
     } catch (err) {
       if ((err as { name?: string })?.name === "AbortError") return;
       setErrorMsg("Network error while loading master audit.");
@@ -354,7 +539,8 @@ export default function OwnerAuditClient({
   }
 
   function handleClearFilters() {
-    setBranchCode("ALL");
+    const resetBranch = isReadOnly ? effectiveInitialBranch : "ALL";
+    setBranchCode(resetBranch);
     setBookId("ALL");
     setReviewStatus("ALL");
     setPaymentTypeFilter("ALL");
@@ -362,7 +548,7 @@ export default function OwnerAuditClient({
     setDateTo("");
     setSearch("");
     void applyFilters({
-      branch_code: "ALL",
+      branch_code: resetBranch,
       book_id: "ALL",
       status: "ALL",
       payment_type: "ALL",
@@ -374,6 +560,7 @@ export default function OwnerAuditClient({
   }
 
   async function openReviewModal(entry: AuditEntryItem) {
+    if (isReadOnly) return;
     setReviewError(null);
     setReviewNotesInput(entry.review_notes ?? "");
 
@@ -444,6 +631,8 @@ export default function OwnerAuditClient({
 
       hydratedEntryCacheRef.current.delete(reviewEntry.id);
       setReviewEntry(null);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
+      invalidateCache(TAB_CACHE_KEYS.auditPrefix);
       await applyFilters({ page });
     } catch {
       setReviewError("Network error while submitting review.");
@@ -453,6 +642,7 @@ export default function OwnerAuditClient({
   }
 
   function openEditModal(entry: AuditEntryItem) {
+    if (isReadOnly) return;
     setEditError(null);
     setEditModal({
       entry,
@@ -538,6 +728,8 @@ export default function OwnerAuditClient({
 
       hydratedEntryCacheRef.current.delete(editModal.entry.id);
       setEditModal(null);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
+      invalidateCache(TAB_CACHE_KEYS.auditPrefix);
       await applyFilters({ page });
     } catch {
       setEditError("Network error while saving changes.");
@@ -547,6 +739,7 @@ export default function OwnerAuditClient({
   }
 
   async function openHistoryModal(entry: AuditEntryItem) {
+    if (isReadOnly) return;
     setHistoryEntry(entry);
     setHistoryLogs([]);
     setHistoryLoading(true);
@@ -566,6 +759,7 @@ export default function OwnerAuditClient({
   }
 
   async function handleExportExcel() {
+    if (isReadOnly) return;
     setExportingExcel(true);
     try {
       let exportEntries = entries;
@@ -688,38 +882,63 @@ export default function OwnerAuditClient({
     printQuery.toString() ? `?${printQuery.toString()}` : ""
   }`;
 
+  if (!auditReady) {
+    if (errorMsg) {
+      return (
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-900"
+        >
+          <ShieldAlert className="h-4 w-4 shrink-0 text-red-600" />
+          <span>{errorMsg}</span>
+        </div>
+      );
+    }
+    return <OwnerAuditLoading />;
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <div>
-          <h1 className="font-serif text-xl font-bold text-[#1B2A4A] sm:text-2xl">
-            Master Register Audit
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-serif text-xl font-bold text-[#1B2A4A] sm:text-2xl">
+              Master Register Audit
+            </h1>
+            {isReadOnly && (
+              <span className="inline-flex items-center rounded-full border border-[#B48A3E]/60 bg-[#FBF5E8] px-3 py-0.5 text-xs font-semibold text-[#78350F]">
+                View-Only &bull; {effectiveLockedBranchName}
+              </span>
+            )}
+          </div>
           <p className="text-sm text-slate-600">
-            Inspect all entries across GenSan Branch and Malungon Branch, view
-            edit history, make audited owner corrections, and export to Excel.
+            {isReadOnly
+              ? `Read-only master register entries and collections scoped strictly to ${effectiveLockedBranchName}.`
+              : "Inspect all entries across GenSan Branch and Malungon Branch, view edit history, make audited owner corrections, and export to Excel."}
           </p>
         </div>
 
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <Link
-            href={printHref}
-            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-[#D8D0C0] bg-white px-4 py-2 text-sm font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] sm:w-auto"
-          >
-            <Printer className="h-4 w-4 text-[#9A722C]" />
-            Print / PDF Sheet
-          </Link>
+        {!isReadOnly && (
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <Link
+              href={printHref}
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg border border-[#D8D0C0] bg-white px-4 py-2 text-sm font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] sm:w-auto"
+            >
+              <Printer className="h-4 w-4 text-[#9A722C]" />
+              Print / PDF Sheet
+            </Link>
 
-          <button
-            type="button"
-            onClick={() => void handleExportExcel()}
-            disabled={totalCount === 0 || exportingExcel}
-            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
-          >
-            <FileSpreadsheet className="h-4 w-4" />
-            {exportingExcel ? "Exporting..." : "Export Excel (.xlsx)"}
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={() => void handleExportExcel()}
+              disabled={totalCount === 0 || exportingExcel}
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+            >
+              <FileSpreadsheet className="h-4 w-4" />
+              {exportingExcel ? "Exporting..." : "Export Excel (.xlsx)"}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Filter Bar */}
@@ -732,18 +951,24 @@ export default function OwnerAuditClient({
             <label className="mb-1 block text-xs font-semibold uppercase text-slate-500">
               Branch
             </label>
-            <select
-              value={branchCode}
-              onChange={(e) => {
-                setBranchCode(e.target.value);
-                void applyFilters({ branch_code: e.target.value });
-              }}
-              className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 focus:border-slate-900 focus:outline-none md:text-sm"
-            >
-              <option value="ALL">All Branches</option>
-              <option value="GENSAN">GenSan Branch</option>
-              <option value="MALUNGON">Malungon Branch</option>
-            </select>
+            {isReadOnly ? (
+              <div className="flex min-h-[44px] w-full items-center rounded-lg border border-[#DFD7C8] bg-[#FAF7F1] px-3 py-2 text-sm font-semibold text-[#1B2A4A]">
+                {effectiveLockedBranchName}
+              </div>
+            ) : (
+              <select
+                value={branchCode}
+                onChange={(e) => {
+                  setBranchCode(e.target.value);
+                  void applyFilters({ branch_code: e.target.value });
+                }}
+                className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 focus:border-slate-900 focus:outline-none md:text-sm"
+              >
+                <option value="ALL">All Branches</option>
+                <option value="GENSAN">GenSan Branch</option>
+                <option value="MALUNGON">Malungon Branch</option>
+              </select>
+            )}
           </div>
 
           <div>
@@ -876,7 +1101,7 @@ export default function OwnerAuditClient({
       )}
 
       {/* Totals Bar */}
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className={isReadOnly ? "grid gap-3" : "grid gap-3 sm:grid-cols-3"}>
         <div className="rounded-xl border border-[#DFD7C8] bg-white p-4 shadow-xs">
           <div className="text-xs font-semibold uppercase text-slate-500">
             Filtered Total ({totals.total_entries} entries)
@@ -896,47 +1121,51 @@ export default function OwnerAuditClient({
           </div>
         </div>
 
-        <div className="rounded-xl border border-[#DFD7C8] bg-white p-4 shadow-xs">
-          <div className="text-xs font-semibold uppercase text-sky-900">
-            GenSan Branch ({totals.gensan.total_entries} entries)
-          </div>
-          <div className="mt-1 font-mono text-xl font-bold tabular-nums text-[#1B2A4A]">
-            {formatPhp(totals.gensan.total_amount_paid)}{" "}
-            <span className="font-sans text-xs font-normal text-slate-500">paid</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-2 text-xs tabular-nums">
-            <span className="font-medium text-emerald-800">
-              Full ({totals.gensan.full_count}):{" "}
-              {formatPhp(totals.gensan.full_amount_paid)}
-            </span>
-            <span className="text-slate-400">&bull;</span>
-            <span className="font-medium text-amber-800">
-              Partial ({totals.gensan.partial_count}):{" "}
-              {formatPhp(totals.gensan.partial_amount_paid)}
-            </span>
-          </div>
-        </div>
+        {!isReadOnly && (
+          <>
+            <div className="rounded-xl border border-[#DFD7C8] bg-white p-4 shadow-xs">
+              <div className="text-xs font-semibold uppercase text-sky-900">
+                GenSan Branch ({totals.gensan.total_entries} entries)
+              </div>
+              <div className="mt-1 font-mono text-xl font-bold tabular-nums text-[#1B2A4A]">
+                {formatPhp(totals.gensan.total_amount_paid)}{" "}
+                <span className="font-sans text-xs font-normal text-slate-500">paid</span>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-2 text-xs tabular-nums">
+                <span className="font-medium text-emerald-800">
+                  Full ({totals.gensan.full_count}):{" "}
+                  {formatPhp(totals.gensan.full_amount_paid)}
+                </span>
+                <span className="text-slate-400">&bull;</span>
+                <span className="font-medium text-amber-800">
+                  Partial ({totals.gensan.partial_count}):{" "}
+                  {formatPhp(totals.gensan.partial_amount_paid)}
+                </span>
+              </div>
+            </div>
 
-        <div className="rounded-xl border border-[#DFD7C8] bg-white p-4 shadow-xs">
-          <div className="text-xs font-semibold uppercase text-emerald-900">
-            Malungon Branch ({totals.malungon.total_entries} entries)
-          </div>
-          <div className="mt-1 font-mono text-xl font-bold tabular-nums text-[#1B2A4A]">
-            {formatPhp(totals.malungon.total_amount_paid)}{" "}
-            <span className="font-sans text-xs font-normal text-slate-500">paid</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-2 text-xs tabular-nums">
-            <span className="font-medium text-emerald-800">
-              Full ({totals.malungon.full_count}):{" "}
-              {formatPhp(totals.malungon.full_amount_paid)}
-            </span>
-            <span className="text-slate-400">&bull;</span>
-            <span className="font-medium text-amber-800">
-              Partial ({totals.malungon.partial_count}):{" "}
-              {formatPhp(totals.malungon.partial_amount_paid)}
-            </span>
-          </div>
-        </div>
+            <div className="rounded-xl border border-[#DFD7C8] bg-white p-4 shadow-xs">
+              <div className="text-xs font-semibold uppercase text-emerald-900">
+                Malungon Branch ({totals.malungon.total_entries} entries)
+              </div>
+              <div className="mt-1 font-mono text-xl font-bold tabular-nums text-[#1B2A4A]">
+                {formatPhp(totals.malungon.total_amount_paid)}{" "}
+                <span className="font-sans text-xs font-normal text-slate-500">paid</span>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-2 text-xs tabular-nums">
+                <span className="font-medium text-emerald-800">
+                  Full ({totals.malungon.full_count}):{" "}
+                  {formatPhp(totals.malungon.full_amount_paid)}
+                </span>
+                <span className="text-slate-400">&bull;</span>
+                <span className="font-medium text-amber-800">
+                  Partial ({totals.malungon.partial_count}):{" "}
+                  {formatPhp(totals.malungon.partial_amount_paid)}
+                </span>
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Mobile Stacked Entry Cards (< 768px Cover Screen) */}
@@ -1057,34 +1286,36 @@ export default function OwnerAuditClient({
                 )}
               </div>
 
-              <div className="mt-3 space-y-2 border-t border-[#EAE3D5] pt-3">
-                <button
-                  type="button"
-                  onClick={() => openReviewModal(entry)}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-3 py-2 text-sm font-semibold text-white hover:bg-[#121D36]"
-                >
-                  <Eye className="h-4 w-4 text-[#DFBE78]" />
-                  Review &amp; Verify
-                </button>
-                <div className="grid grid-cols-2 gap-2">
+              {!isReadOnly && (
+                <div className="mt-3 space-y-2 border-t border-[#EAE3D5] pt-3">
                   <button
                     type="button"
-                    onClick={() => openEditModal(entry)}
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                    onClick={() => openReviewModal(entry)}
+                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-3 py-2 text-sm font-semibold text-white hover:bg-[#121D36]"
                   >
-                    <Pencil className="h-4 w-4" />
-                    Edit
+                    <Eye className="h-4 w-4 text-[#DFBE78]" />
+                    Review &amp; Verify
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void openHistoryModal(entry)}
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    <History className="h-4 w-4" />
-                    History
-                  </button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(entry)}
+                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Pencil className="h-4 w-4" />
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void openHistoryModal(entry)}
+                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <History className="h-4 w-4" />
+                      History
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           ))
         )}
@@ -1103,16 +1334,18 @@ export default function OwnerAuditClient({
               <th className="px-4 py-3">Amount Paid</th>
               <th className="px-4 py-3">Review Status</th>
               <th className="px-4 py-3">Encoded By</th>
-              <th className="px-4 py-3 text-right">Actions</th>
+              {!isReadOnly && (
+                <th className="px-4 py-3 text-right">Actions</th>
+              )}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {loading ? (
-              <TableRowsSkeleton rows={8} columns={9} />
+              <TableRowsSkeleton rows={8} columns={isReadOnly ? 8 : 9} />
             ) : entries.length === 0 ? (
               <tr>
                 <td
-                  colSpan={9}
+                  colSpan={isReadOnly ? 8 : 9}
                   className="px-4 py-10 text-center text-slate-500"
                 >
                   No entries match your filters.
@@ -1218,34 +1451,36 @@ export default function OwnerAuditClient({
                       </span>
                     </div>
                   </td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right">
-                    <div className="inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => openReviewModal(entry)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#1B2A4A] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#121D36]"
-                      >
-                        <Eye className="h-3.5 w-3.5 text-[#DFBE78]" />
-                        Review &amp; Verify
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(entry)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void openHistoryModal(entry)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        <History className="h-3.5 w-3.5" />
-                        History
-                      </button>
-                    </div>
-                  </td>
+                  {!isReadOnly && (
+                    <td className="whitespace-nowrap px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openReviewModal(entry)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#1B2A4A] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#121D36]"
+                        >
+                          <Eye className="h-3.5 w-3.5 text-[#DFBE78]" />
+                          Review &amp; Verify
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(entry)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void openHistoryModal(entry)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <History className="h-3.5 w-3.5" />
+                          History
+                        </button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))
             )}
@@ -1296,7 +1531,7 @@ export default function OwnerAuditClient({
       )}
 
       {/* Side-by-Side Lawyer Review Modal */}
-      {reviewEntry && (
+      {!isReadOnly && reviewEntry && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4"
           role="dialog"
@@ -1534,7 +1769,7 @@ export default function OwnerAuditClient({
       )}
 
       {/* Owner Edit Modal */}
-      {editModal && (
+      {!isReadOnly && editModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4"
           role="dialog"
@@ -1901,7 +2136,7 @@ export default function OwnerAuditClient({
       )}
 
       {/* History / Diff Modal */}
-      {historyEntry && (
+      {!isReadOnly && historyEntry && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4"
           role="dialog"

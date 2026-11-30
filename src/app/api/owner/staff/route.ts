@@ -3,8 +3,9 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { hashPassword } from "@/lib/auth/crypto";
 import { requireApprovedOwnerApi } from "@/lib/owner/auth";
 import { getBranchDisplayName } from "@/lib/auth/session";
+import { fetchOwnerBranchesSnapshot } from "@/lib/owner/branches";
 import { fetchOwnerStaffSnapshot } from "@/lib/owner/staff";
-import type { OperatingBranchCode } from "@/types/database";
+import type { OperatingBranchCode, StaffAccountRole } from "@/types/database";
 
 export const preferredRegion = "sin1";
 
@@ -13,12 +14,19 @@ export async function GET() {
     const auth = await requireApprovedOwnerApi();
     if (auth.error) return auth.error;
 
-    const snapshot = await fetchOwnerStaffSnapshot();
+    const [snapshot, branchConfigs] = await Promise.all([
+      fetchOwnerStaffSnapshot(),
+      fetchOwnerBranchesSnapshot(),
+    ]);
     if (snapshot.permissionError) {
       return NextResponse.json(
         {
           error:
             "Database permission denied for branch_users. Run scripts/grant_branch_users_permissions.sql in Supabase SQL Editor.",
+          permissionError: true,
+          staff: snapshot.staff,
+          branches: snapshot.branches,
+          branchConfigs,
         },
         { status: 500 }
       );
@@ -27,6 +35,8 @@ export async function GET() {
     return NextResponse.json({
       staff: snapshot.staff,
       branches: snapshot.branches,
+      branchConfigs,
+      permissionError: false,
     });
   } catch (err) {
     console.error("GET /api/owner/staff failed:", err);
@@ -47,6 +57,7 @@ export async function POST(request: NextRequest) {
       full_name?: unknown;
       username?: unknown;
       password?: unknown;
+      role?: unknown;
     } | null;
 
     if (!body) {
@@ -63,6 +74,19 @@ export async function POST(request: NextRequest) {
     const username =
       typeof body.username === "string" ? body.username.trim() : "";
     const password = typeof body.password === "string" ? body.password : "";
+    const rawRole = body.role;
+    if (
+      rawRole !== undefined &&
+      rawRole !== "encoder" &&
+      rawRole !== "branch_manager"
+    ) {
+      return NextResponse.json(
+        { error: "Account role must be 'encoder' or 'branch_manager'." },
+        { status: 400 }
+      );
+    }
+    const staffRole: StaffAccountRole =
+      rawRole === "branch_manager" ? "branch_manager" : "encoder";
 
     if (!branchId) {
       return NextResponse.json(
@@ -167,11 +191,12 @@ export async function POST(request: NextRequest) {
         full_name: fullName,
         username,
         password_hash: passwordHash,
+        role: staffRole,
         is_active: true,
         revoked_at: null,
       })
       .select(
-        "id, branch_id, full_name, username, is_active, created_at, revoked_at"
+        "id, branch_id, full_name, username, role, is_active, created_at, revoked_at"
       )
       .single();
 
@@ -198,6 +223,7 @@ export async function POST(request: NextRequest) {
         branch_name: branchDisplay,
         full_name: created.full_name,
         username: created.username,
+        role: staffRole,
         created_by: auth.valid.branch.branch_code,
       },
     });
@@ -211,6 +237,8 @@ export async function POST(request: NextRequest) {
           branch_name: branchDisplay,
           full_name: created.full_name,
           username: created.username,
+          role:
+            created.role === "branch_manager" ? "branch_manager" : "encoder",
           is_active: Boolean(created.is_active),
           created_at: created.created_at,
           revoked_at: created.revoked_at ?? null,

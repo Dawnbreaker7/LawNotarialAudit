@@ -31,7 +31,21 @@ export interface BranchEntryCounts {
 export interface LockedEntrySummary {
   entry_number: number;
   locked_by_name: string;
+  expires_at?: string;
   is_own_lock: boolean;
+}
+
+export interface ActiveEntryLockRow {
+  entry_number: number;
+  locked_by_name: string;
+  locked_by_user_id: string | null;
+  lock_session_token: string;
+  expires_at: string;
+}
+
+export interface LockOwnershipContext {
+  currentLockToken?: string | null;
+  branchUserId?: string | null;
 }
 
 export interface BranchRegisterSnapshot {
@@ -150,10 +164,77 @@ export async function getActiveBranchBook(
   return data ?? null;
 }
 
+/**
+ * Matches acquire_entry_lock ownership: token match or authenticated branch_user_id match.
+ */
+export function isOwnEntryLock(
+  lock: Pick<ActiveEntryLockRow, "lock_session_token" | "locked_by_user_id">,
+  context: LockOwnershipContext = {}
+): boolean {
+  const token = context.currentLockToken?.trim() || null;
+  const branchUserId = context.branchUserId || null;
+  const matchesUser =
+    Boolean(branchUserId) && lock.locked_by_user_id === branchUserId;
+  if (token) {
+    return lock.lock_session_token === token || matchesUser;
+  }
+  return matchesUser;
+}
+
+export function mapActiveEntryLocks(
+  activeLocks: ActiveEntryLockRow[],
+  context: LockOwnershipContext = {}
+): LockedEntrySummary[] {
+  return activeLocks
+    .map((lock) => ({
+      entry_number: lock.entry_number,
+      locked_by_name: lock.locked_by_name,
+      expires_at: lock.expires_at,
+      is_own_lock: isOwnEntryLock(lock, context),
+    }))
+    .sort((a, b) => a.entry_number - b.entry_number);
+}
+
+/**
+ * Fetches non-expired locks for a book and strips internal lock tokens.
+ * Non-fatal: returns [] on any database or network error.
+ */
+export async function fetchActiveEntryLocksForBook(
+  bookId: string,
+  context: LockOwnershipContext = {},
+  supabaseClient?: ReturnType<typeof createAdminClient>
+): Promise<LockedEntrySummary[]> {
+  try {
+    const supabase = supabaseClient ?? createAdminClient();
+    const nowIso = new Date().toISOString();
+    const { data, error } = await supabase
+      .from("entry_number_locks")
+      .select(
+        "entry_number, locked_by_name, locked_by_user_id, lock_session_token, expires_at"
+      )
+      .eq("book_id", bookId)
+      .gt("expires_at", nowIso);
+
+    if (error) {
+      console.warn(
+        "Non-fatal warning loading entry_number_locks:",
+        error.message
+      );
+      return [];
+    }
+
+    return mapActiveEntryLocks((data ?? []) as ActiveEntryLockRow[], context);
+  } catch (err) {
+    console.warn("Non-fatal warning loading entry_number_locks:", err);
+    return [];
+  }
+}
+
 export async function getUsedEntryNumbersForBook(
   branchId: string,
   bookId: string,
-  currentLockToken?: string | null
+  currentLockToken?: string | null,
+  branchUserId?: string | null
 ): Promise<{
   usedEntryNumbers: number[];
   nextAvailableEntryNumber: number | null;
@@ -171,7 +252,7 @@ export async function getUsedEntryNumbersForBook(
       .order("entry_number", { ascending: true }),
     supabase
       .from("entry_number_locks")
-      .select("entry_number, lock_session_token")
+      .select("entry_number, locked_by_user_id, lock_session_token")
       .eq("book_id", bookId)
       .gt("expires_at", nowIso),
   ]);
@@ -189,10 +270,12 @@ export async function getUsedEntryNumbersForBook(
   const usedEntryNumbers = (entriesRes.data ?? []).map(
     (row) => row.entry_number
   );
+  const lockContext: LockOwnershipContext = {
+    currentLockToken,
+    branchUserId,
+  };
   const blockedByOthers = (locksRes.error ? [] : (locksRes.data ?? []))
-    .filter(
-      (lock) => !currentLockToken || lock.lock_session_token !== currentLockToken
-    )
+    .filter((lock) => !isOwnEntryLock(lock, lockContext))
     .map((lock) => lock.entry_number);
 
   const isBookFull = computeNextAvailableEntryNumber(usedEntryNumbers) === null;
@@ -214,12 +297,8 @@ function summarizeIndexRows(
     page_no: number;
     review_status: string | null;
   }>,
-  activeLocks: Array<{
-    entry_number: number;
-    locked_by_name: string;
-    lock_session_token: string;
-  }> = [],
-  currentLockToken?: string | null
+  activeLocks: ActiveEntryLockRow[] = [],
+  lockContext: LockOwnershipContext = {}
 ) {
   const usedEntryNumbers: number[] = [];
   const pageSet = new Set<number>();
@@ -245,15 +324,7 @@ function summarizeIndexRows(
 
   usedEntryNumbers.sort((a, b) => a - b);
 
-  const lockedEntries: LockedEntrySummary[] = activeLocks
-    .map((lock) => ({
-      entry_number: lock.entry_number,
-      locked_by_name: lock.locked_by_name,
-      is_own_lock: Boolean(
-        currentLockToken && lock.lock_session_token === currentLockToken
-      ),
-    }))
-    .sort((a, b) => a.entry_number - b.entry_number);
+  const lockedEntries = mapActiveEntryLocks(activeLocks, lockContext);
 
   const blockedByOthers = lockedEntries
     .filter((lock) => !lock.is_own_lock)
@@ -294,6 +365,10 @@ export async function fetchBranchRegisterSnapshot(
   const isDev = Boolean(valid.is_dev || valid.branch.is_dev);
   const scope: "page" | "book" = options?.scope === "book" ? "book" : "page";
   const currentLockToken = options?.lockToken?.trim() || null;
+  const lockContext: LockOwnershipContext = {
+    currentLockToken,
+    branchUserId: valid.branch_user_id ?? null,
+  };
   const book = await getActiveBranchBook(valid.branch.id);
 
   if (!book) {
@@ -334,7 +409,9 @@ export async function fetchBranchRegisterSnapshot(
 
   const locksPromise = supabase
     .from("entry_number_locks")
-    .select("entry_number, locked_by_name, lock_session_token")
+    .select(
+      "entry_number, locked_by_name, locked_by_user_id, lock_session_token, expires_at"
+    )
     .eq("book_id", book.id)
     .gt("expires_at", nowIso);
 
@@ -344,11 +421,7 @@ export async function fetchBranchRegisterSnapshot(
     page_no: number;
     review_status: string | null;
   }> = [];
-  let lockRowsData: Array<{
-    entry_number: number;
-    locked_by_name: string;
-    lock_session_token: string;
-  }> = [];
+  let lockRowsData: ActiveEntryLockRow[] = [];
   let loadedPageNo: number | null = null;
   let hasAttachmentsField = true;
 
@@ -422,7 +495,7 @@ export async function fetchBranchRegisterSnapshot(
     const summary = summarizeIndexRows(
       indexRowsData,
       lockRowsData,
-      currentLockToken
+      lockContext
     );
     loadedPageNo = summary.latestPageNo;
 
@@ -443,7 +516,7 @@ export async function fetchBranchRegisterSnapshot(
   const summary = summarizeIndexRows(
     indexRowsData,
     lockRowsData,
-    currentLockToken
+    lockContext
   );
   const entries = rawEntriesData.map((row) =>
     normalizeBranchEntry(

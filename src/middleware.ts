@@ -96,7 +96,7 @@ export async function middleware(request: NextRequest) {
     sessionRow.branch_user_id
       ? supabase
           .from("branch_users")
-          .select("is_active")
+          .select("role, is_active")
           .eq("id", sessionRow.branch_user_id)
           .maybeSingle()
       : Promise.resolve({ data: null }),
@@ -124,11 +124,20 @@ export async function middleware(request: NextRequest) {
     return redirectClearingSession(request, "/login?reason=revoked");
   }
 
-  const role = branchRow.role;
+  const branchRole = branchRow.role;
+  const effectiveRole =
+    branchRole === "owner"
+      ? "owner"
+      : staffResult.data?.role === "branch_manager"
+        ? "branch_manager"
+        : "branch";
   const isDev = Boolean(branchRow.is_dev);
   const isApproved =
-    role === "owner" || Boolean(deviceResult.data?.is_approved);
-  const approvedHome = role === "owner" ? "/owner/dashboard" : "/branch/register";
+    effectiveRole === "owner" || Boolean(deviceResult.data?.is_approved);
+  const approvedHome =
+    effectiveRole === "owner" || effectiveRole === "branch_manager"
+      ? "/owner/dashboard"
+      : "/branch/register";
 
   if (!isApproved) {
     if (pathname === "/pending-approval") {
@@ -145,11 +154,20 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(new URL(approvedHome, request.url));
   }
 
-  if (pathname.startsWith("/owner") && role !== "owner") {
+  if (effectiveRole === "branch_manager") {
+    const allowedManagerPath =
+      pathname === "/owner/dashboard" || pathname === "/owner/audit";
+    if (!allowedManagerPath) {
+      return NextResponse.redirect(new URL("/owner/dashboard", request.url));
+    }
+    return NextResponse.next();
+  }
+
+  if (pathname.startsWith("/owner") && effectiveRole !== "owner") {
     return NextResponse.redirect(new URL("/branch/register", request.url));
   }
 
-  if (pathname.startsWith("/branch") && role !== "branch" && !isDev) {
+  if (pathname.startsWith("/branch") && effectiveRole !== "branch" && !isDev) {
     return NextResponse.redirect(new URL("/owner/dashboard", request.url));
   }
 

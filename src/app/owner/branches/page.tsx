@@ -7,8 +7,13 @@ export const dynamic = "force-dynamic";
 
 export default async function OwnerBranchesPage() {
   const valid = await getValidSession();
-  if (!valid || valid.branch.role !== "owner") {
+  if (!valid) {
     redirect("/login");
+  }
+  if (valid.role !== "owner") {
+    redirect(
+      valid.role === "branch_manager" ? "/owner/dashboard" : "/branch/register"
+    );
   }
 
   const initialBranches = await fetchOwnerBranchesSnapshot();

@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireApprovedOwnerApi } from "@/lib/owner/auth";
+import { requireOwnerOrBranchManagerApi } from "@/lib/owner/auth";
 import { queryOwnerLogs } from "@/lib/owner/audit";
 
 export const preferredRegion = "sin1";
 
 export async function GET(request: NextRequest) {
   try {
-    const auth = await requireApprovedOwnerApi();
+    const auth = await requireOwnerOrBranchManagerApi();
     if (auth.error) return auth.error;
 
     const sp = request.nextUrl.searchParams;
@@ -16,11 +16,17 @@ export async function GET(request: NextRequest) {
       ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 100)
       : 100;
 
+    const scopedBranchId =
+      auth.valid.role === "branch_manager" ? auth.valid.branch.id : undefined;
+
     const logs = await queryOwnerLogs({
       limit,
       target_id: sp.get("target_id") ?? undefined,
       action: sp.get("action") ?? undefined,
-      branch_code: sp.get("branch_code") ?? undefined,
+      branch_code: scopedBranchId
+        ? undefined
+        : (sp.get("branch_code") ?? undefined),
+      scopedBranchId,
     });
 
     return NextResponse.json({ logs });

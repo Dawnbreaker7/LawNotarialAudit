@@ -6,6 +6,8 @@ export type BranchCode =
   | "MALUNGON";
 export type OperatingBranchCode = "GENSAN" | "MALUNGON";
 export type BranchRole = "owner" | "branch";
+export type SessionRole = "owner" | "branch_manager" | "branch";
+export type StaffAccountRole = "encoder" | "branch_manager";
 export type DeviceType = "desktop" | "mobile" | "tablet" | "unknown";
 export type ReviewStatus = "for_review" | "approved" | "flagged";
 export type PaymentType = "full" | "partial";
@@ -68,6 +70,7 @@ export interface BranchUser {
   full_name: string;
   username: string;
   password_hash: string;
+  role: StaffAccountRole;
   is_active: boolean;
   created_at: string;
   revoked_at: string | null;
@@ -232,7 +235,7 @@ export interface Database {
         Row: TableRow<BranchUser>;
         Insert: TableInsert<
           BranchUser,
-          "id" | "is_active" | "created_at" | "revoked_at"
+          "id" | "role" | "is_active" | "created_at" | "revoked_at"
         >;
         Update: TableUpdate<BranchUser>;
         Relationships: [];

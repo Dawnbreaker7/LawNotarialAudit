@@ -31,11 +31,31 @@ import {
   getManilaPeriodDateRange,
   type DashboardPeriod,
 } from "@/lib/owner/periods";
-import type { PaymentType, ReviewStatus } from "@/types/database";
+import type {
+  OperatingBranchCode,
+  PaymentType,
+  ReviewStatus,
+} from "@/types/database";
+import OwnerDashboardLoading from "@/app/owner/dashboard/loading";
+import { useOwnerSession } from "@/components/OwnerSessionContext";
+import {
+  TAB_CACHE_DEFAULT_TTL_MS,
+  TAB_CACHE_KEYS,
+  TAB_CACHE_STALE_MS,
+  fetchApiJson,
+  fetchWithCache,
+  getCached,
+  isCacheStale,
+  scheduleOwnerTabsPrewarm,
+  setCached,
+} from "@/lib/client/tabCache";
 import { EntryListSkeleton } from "@/components/Skeletons";
 
 interface OwnerDashboardClientProps {
-  data: OwnerDashboardData;
+  data?: OwnerDashboardData;
+  isBranchManager?: boolean;
+  lockedBranchCode?: OperatingBranchCode;
+  lockedBranchName?: string;
 }
 
 type ActiveModalType = "entries" | "acts" | "logs" | "period" | null;
@@ -263,11 +283,13 @@ function KpiCard({
   title,
   period,
   totals,
+  lockedBranchCode,
   onSelect,
 }: {
   title: string;
   period: DashboardPeriod;
   totals: AuditTotals;
+  lockedBranchCode?: OperatingBranchCode;
   onSelect: (period: DashboardPeriod) => void;
 }) {
   return (
@@ -316,26 +338,49 @@ function KpiCard({
         </div>
       </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-2 border-t border-[#DFD7C8] pt-3 text-xs">
-        <div>
-          <div className="text-[#64748B]">GenSan Branch</div>
-          <div className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
-            {formatPhp(totals.gensan.total_amount_paid)}
+      {lockedBranchCode ? (
+        <div className="mt-3 border-t border-[#DFD7C8] pt-3 text-xs">
+          <div className="text-[#64748B]">
+            {lockedBranchCode === "GENSAN" ? "GenSan Branch" : "Malungon Branch"}
           </div>
-          <div className="font-mono text-xs tabular-nums text-[#64748B]">
-            {totals.gensan.total_entries} entries
+          <div className="mt-0.5 flex items-baseline justify-between gap-2">
+            <span className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
+              {formatPhp(
+                lockedBranchCode === "GENSAN"
+                  ? totals.gensan.total_amount_paid
+                  : totals.malungon.total_amount_paid
+              )}
+            </span>
+            <span className="font-mono text-xs tabular-nums text-[#64748B]">
+              {lockedBranchCode === "GENSAN"
+                ? totals.gensan.total_entries
+                : totals.malungon.total_entries}{" "}
+              entries
+            </span>
           </div>
         </div>
-        <div>
-          <div className="text-[#64748B]">Malungon Branch</div>
-          <div className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
-            {formatPhp(totals.malungon.total_amount_paid)}
+      ) : (
+        <div className="mt-3 grid grid-cols-2 gap-2 border-t border-[#DFD7C8] pt-3 text-xs">
+          <div>
+            <div className="text-[#64748B]">GenSan Branch</div>
+            <div className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
+              {formatPhp(totals.gensan.total_amount_paid)}
+            </div>
+            <div className="font-mono text-xs tabular-nums text-[#64748B]">
+              {totals.gensan.total_entries} entries
+            </div>
           </div>
-          <div className="font-mono text-xs tabular-nums text-[#64748B]">
-            {totals.malungon.total_entries} entries
+          <div>
+            <div className="text-[#64748B]">Malungon Branch</div>
+            <div className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
+              {formatPhp(totals.malungon.total_amount_paid)}
+            </div>
+            <div className="font-mono text-xs tabular-nums text-[#64748B]">
+              {totals.malungon.total_entries} entries
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       <div className="mt-3 flex items-center justify-end border-t border-[#DFD7C8]/70 pt-2.5 text-xs font-medium text-[#64748B] transition group-hover:text-emerald-800">
         View Breakdown &rarr;
@@ -358,8 +403,8 @@ function DashboardModalShell({
   subtitle?: string;
   countLabel?: string;
   filterBar: ReactNode;
-  footerLinkHref: string;
-  footerLinkLabel: string;
+  footerLinkHref?: string;
+  footerLinkLabel?: string;
   onClose: () => void;
   children: ReactNode;
 }) {
@@ -413,14 +458,18 @@ function DashboardModalShell({
 
         {/* Sticky Modal Footer */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[#DFD7C8] bg-[#FAF7F1] px-4 py-3 sm:px-6">
-          <Link
-            href={footerLinkHref}
-            onClick={onClose}
-            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-[#1B2A4A] transition hover:text-[#121D36] hover:underline"
-          >
-            {footerLinkLabel}
-            <ArrowRight className="h-4 w-4 text-[#B48A3E]" />
-          </Link>
+          {footerLinkHref && footerLinkLabel ? (
+            <Link
+              href={footerLinkHref}
+              onClick={onClose}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-[#1B2A4A] transition hover:text-[#121D36] hover:underline"
+            >
+              {footerLinkLabel}
+              <ArrowRight className="h-4 w-4 text-[#B48A3E]" />
+            </Link>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
             onClick={onClose}
@@ -436,9 +485,11 @@ function DashboardModalShell({
 
 function EntrySummaryRow({
   entry,
+  isBranchManager = false,
   onNavigate,
 }: {
   entry: AuditEntryItem;
+  isBranchManager?: boolean;
   onNavigate?: () => void;
 }) {
   return (
@@ -474,14 +525,16 @@ function EntrySummaryRow({
             {formatDateTime(entry.notarized_at)}
           </div>
         </div>
-        <Link
-          href={`/owner/audit?review_id=${encodeURIComponent(entry.id)}`}
-          onClick={onNavigate}
-          className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#121D36]"
-        >
-          <Eye className="h-3.5 w-3.5 text-[#B48A3E]" />
-          Review &amp; Verify
-        </Link>
+        {!isBranchManager && (
+          <Link
+            href={`/owner/audit?review_id=${encodeURIComponent(entry.id)}`}
+            onClick={onNavigate}
+            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#121D36]"
+          >
+            <Eye className="h-3.5 w-3.5 text-[#B48A3E]" />
+            Review &amp; Verify
+          </Link>
+        )}
       </div>
     </div>
   );
@@ -520,17 +573,85 @@ function LogRow({ log }: { log: EnrichedAuditLog }) {
 }
 
 export default function OwnerDashboardClient({
-  data,
+  data: initialDataProp,
+  isBranchManager: isBranchManagerProp,
+  lockedBranchCode: lockedBranchCodeProp,
+  lockedBranchName: lockedBranchNameProp,
 }: OwnerDashboardClientProps) {
-  const {
-    kpis,
-    recentEntries,
-    totalEntriesCount,
-    actBreakdown,
-    recentLogs,
-    totalLogsCount,
-    activeBooks,
-  } = data;
+  const session = useOwnerSession();
+  const isBranchManager =
+    isBranchManagerProp ?? session.role === "branch_manager";
+  const lockedBranchCode: OperatingBranchCode | undefined =
+    lockedBranchCodeProp ??
+    (isBranchManager
+      ? session.branch_code === "MALUNGON"
+        ? "MALUNGON"
+        : "GENSAN"
+      : undefined);
+  const lockedBranchName =
+    lockedBranchNameProp ??
+    (isBranchManager ? session.branch_name : undefined);
+  const effectiveBranchName =
+    lockedBranchName ??
+    (lockedBranchCode === "MALUNGON" ? "Malungon Branch" : "GenSan Branch");
+
+  const [dashboardData, setDashboardData] = useState<OwnerDashboardData | null>(
+    () => {
+      if (initialDataProp) {
+        return setCached(TAB_CACHE_KEYS.dashboard, initialDataProp);
+      }
+      return getCached<OwnerDashboardData>(TAB_CACHE_KEYS.dashboard);
+    }
+  );
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialDataProp) return;
+    const cached = getCached<OwnerDashboardData>(TAB_CACHE_KEYS.dashboard);
+    if (cached) {
+      setDashboardData(cached);
+    }
+
+    if (!cached || isCacheStale(TAB_CACHE_KEYS.dashboard, TAB_CACHE_STALE_MS)) {
+      let cancelled = false;
+      void fetchWithCache(
+        TAB_CACHE_KEYS.dashboard,
+        () => fetchApiJson<OwnerDashboardData>("/api/owner/dashboard"),
+        { force: Boolean(cached), ttlMs: TAB_CACHE_DEFAULT_TTL_MS }
+      )
+        .then((fresh) => {
+          if (!cancelled) {
+            setDashboardData(fresh);
+            setLoadError(null);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!cancelled && !cached) {
+            setLoadError(
+              err instanceof Error
+                ? err.message
+                : "Failed to load dashboard data."
+            );
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [initialDataProp]);
+
+  useEffect(() => {
+    if (!dashboardData) return;
+    scheduleOwnerTabsPrewarm(session.role);
+  }, [dashboardData, session.role]);
+
+  const kpis = dashboardData?.kpis;
+  const recentEntries = dashboardData?.recentEntries ?? [];
+  const totalEntriesCount = dashboardData?.totalEntriesCount ?? 0;
+  const actBreakdown = dashboardData?.actBreakdown ?? [];
+  const recentLogs = dashboardData?.recentLogs ?? [];
+  const totalLogsCount = dashboardData?.totalLogsCount ?? 0;
+  const activeBooks = dashboardData?.activeBooks ?? [];
 
   const gensanBook = activeBooks.find((b) => b.branch_code === "GENSAN");
   const malungonBook = activeBooks.find((b) => b.branch_code === "MALUNGON");
@@ -717,18 +838,22 @@ export default function OwnerDashboardClient({
   }
 
   function openPeriodModal(period: DashboardPeriod) {
+    const initialBranch: EntryBranchFilter =
+      isBranchManager && lockedBranchCode ? lockedBranchCode : "ALL";
     setSelectedPeriod(period);
-    setModalBranch("ALL");
+    setModalBranch(initialBranch);
     setModalPaymentFilter("ALL");
     setPeriodEntries([]);
     setActiveModal("period");
-    void fetchPeriodEntries(period, "ALL");
+    void fetchPeriodEntries(period, initialBranch);
   }
 
   function handleSelectModalBranch(branch: EntryBranchFilter) {
-    setModalBranch(branch);
+    const targetBranch =
+      isBranchManager && lockedBranchCode ? lockedBranchCode : branch;
+    setModalBranch(targetBranch);
     if (selectedPeriod) {
-      void fetchPeriodEntries(selectedPeriod, branch);
+      void fetchPeriodEntries(selectedPeriod, targetBranch);
     }
   }
 
@@ -853,21 +978,46 @@ export default function OwnerDashboardClient({
     };
   }, [periodDisplayEntries]);
 
+  if (!dashboardData || !kpis) {
+    if (loadError) {
+      return (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-300 bg-[#FEF2F2] p-5 text-sm text-[#7F1D1D]"
+        >
+          {loadError}
+        </div>
+      );
+    }
+    return <OwnerDashboardLoading />;
+  }
+
   return (
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="font-serif text-xl font-bold text-[#1B2A4A] sm:text-2xl">
-            Owner Financial &amp; Audit Dashboard
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-serif text-xl font-bold text-[#1B2A4A] sm:text-2xl">
+              {isBranchManager
+                ? "Branch Manager Dashboard"
+                : "Owner Financial & Audit Dashboard"}
+            </h1>
+            {isBranchManager && (
+              <span className="inline-flex items-center rounded-full border border-[#B48A3E]/60 bg-[#FBF5E8] px-3 py-0.5 text-xs font-semibold text-[#78350F]">
+                Showing {effectiveBranchName} Only
+              </span>
+            )}
+          </div>
           <p className="text-sm text-[#64748B]">
-            Consolidated oversight across GenSan Branch and Malungon Branch.
+            {isBranchManager
+              ? `Read-only financial & ledger overview scoped strictly to ${effectiveBranchName}.`
+              : "Consolidated oversight across GenSan Branch and Malungon Branch."}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {kpis.allTime.partial_count > 0 && (
+          {!isBranchManager && kpis.allTime.partial_count > 0 && (
             <Link
               href="/owner/audit?payment_type=partial"
               className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-[#FFFBEB] px-3.5 py-2 text-xs font-semibold text-[#78350F] transition hover:bg-amber-100 sm:w-auto"
@@ -879,7 +1029,7 @@ export default function OwnerDashboardClient({
             href="/owner/audit"
             className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#121D36] sm:w-auto"
           >
-            Open Master Audit
+            {isBranchManager ? "View Master Audit" : "Open Master Audit"}
             <ArrowRight className="h-4 w-4 text-[#B48A3E]" />
           </Link>
         </div>
@@ -887,51 +1037,84 @@ export default function OwnerDashboardClient({
 
       {/* Lawyer Review Queue KPI Card */}
       <section>
-        <Link
-          href="/owner/audit?status=for_review"
-          className="group flex flex-col gap-3 rounded-xl border border-[#B48A3E] bg-[#FBF5E8] p-5 shadow-xs transition hover:bg-[#F4EFE4] sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wide text-[#B48A3E]">
-                For Lawyer Review
-              </span>
-              {data.reviewCounts.flagged > 0 && (
-                <span className="rounded-full bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
-                  {data.reviewCounts.flagged} flagged
+        {isBranchManager ? (
+          <div className="flex flex-col gap-3 rounded-xl border border-[#B48A3E] bg-[#FBF5E8] p-5 shadow-xs sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wide text-[#B48A3E]">
+                  Review Status ({effectiveBranchName})
                 </span>
-              )}
-              <span className="rounded-full bg-[#ECFDF5] px-2.5 py-0.5 text-xs font-semibold text-[#065F46]">
-                {data.reviewCounts.approved} approved
-              </span>
+                {dashboardData.reviewCounts.flagged > 0 && (
+                  <span className="rounded-full bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
+                    {dashboardData.reviewCounts.flagged} flagged
+                  </span>
+                )}
+                <span className="rounded-full bg-[#ECFDF5] px-2.5 py-0.5 text-xs font-semibold text-[#065F46]">
+                  {dashboardData.reviewCounts.approved} approved
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2.5">
+                <span className="font-serif text-3xl font-bold tabular-nums text-[#1B2A4A]">
+                  {dashboardData.reviewCounts.forReview}
+                </span>
+                <span className="text-sm text-[#1C2434]">
+                  {dashboardData.reviewCounts.forReview === 1
+                    ? "entry awaiting owner verification"
+                    : "entries awaiting owner verification"}
+                </span>
+              </div>
             </div>
-            <div className="flex items-baseline gap-2.5">
-              <span className="font-serif text-3xl font-bold tabular-nums text-[#1B2A4A]">
-                {data.reviewCounts.forReview}
-              </span>
-              <span className="text-sm text-[#1C2434]">
-                {data.reviewCounts.forReview === 1
-                  ? "entry awaiting verification"
-                  : "entries awaiting verification"}
-              </span>
-            </div>
-            <p className="text-xs text-[#64748B]">
-              GenSan:{" "}
-              <strong className="text-[#1B2A4A]">
-                {data.reviewCounts.gensanForReview}
-              </strong>{" "}
-              &bull; Malungon:{" "}
-              <strong className="text-[#1B2A4A]">
-                {data.reviewCounts.malungonForReview}
-              </strong>
-            </p>
+            <span className="inline-flex items-center rounded-full border border-[#DFD7C8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1B2A4A]">
+              View-Only Branch Scope
+            </span>
           </div>
+        ) : (
+          <Link
+            href="/owner/audit?status=for_review"
+            className="group flex flex-col gap-3 rounded-xl border border-[#B48A3E] bg-[#FBF5E8] p-5 shadow-xs transition hover:bg-[#F4EFE4] sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wide text-[#B48A3E]">
+                  For Lawyer Review
+                </span>
+                {dashboardData.reviewCounts.flagged > 0 && (
+                  <span className="rounded-full bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
+                    {dashboardData.reviewCounts.flagged} flagged
+                  </span>
+                )}
+                <span className="rounded-full bg-[#ECFDF5] px-2.5 py-0.5 text-xs font-semibold text-[#065F46]">
+                  {dashboardData.reviewCounts.approved} approved
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2.5">
+                <span className="font-serif text-3xl font-bold tabular-nums text-[#1B2A4A]">
+                  {dashboardData.reviewCounts.forReview}
+                </span>
+                <span className="text-sm text-[#1C2434]">
+                  {dashboardData.reviewCounts.forReview === 1
+                    ? "entry awaiting verification"
+                    : "entries awaiting verification"}
+                </span>
+              </div>
+              <p className="text-xs text-[#64748B]">
+                GenSan:{" "}
+                <strong className="text-[#1B2A4A]">
+                  {dashboardData.reviewCounts.gensanForReview}
+                </strong>{" "}
+                &bull; Malungon:{" "}
+                <strong className="text-[#1B2A4A]">
+                  {dashboardData.reviewCounts.malungonForReview}
+                </strong>
+              </p>
+            </div>
 
-          <span className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#1B2A4A] px-4 py-2 text-sm font-semibold text-white transition group-hover:bg-[#121D36]">
-            Review &amp; Verify Queue
-            <ArrowRight className="h-4 w-4 text-[#B48A3E]" />
-          </span>
-        </Link>
+            <span className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#1B2A4A] px-4 py-2 text-sm font-semibold text-white transition group-hover:bg-[#121D36]">
+              Review &amp; Verify Queue
+              <ArrowRight className="h-4 w-4 text-[#B48A3E]" />
+            </span>
+          </Link>
+        )}
       </section>
 
       {/* KPI Summary Cards */}
@@ -940,30 +1123,34 @@ export default function OwnerDashboardClient({
           title="Today"
           period="today"
           totals={kpis.today}
+          lockedBranchCode={lockedBranchCode}
           onSelect={openPeriodModal}
         />
         <KpiCard
           title="This Week"
           period="week"
           totals={kpis.week}
+          lockedBranchCode={lockedBranchCode}
           onSelect={openPeriodModal}
         />
         <KpiCard
           title="This Month"
           period="month"
           totals={kpis.month}
+          lockedBranchCode={lockedBranchCode}
           onSelect={openPeriodModal}
         />
         <KpiCard
           title="All-Time"
           period="all"
           totals={kpis.allTime}
+          lockedBranchCode={lockedBranchCode}
           onSelect={openPeriodModal}
         />
       </section>
 
-      {/* Side-by-Side Branch Comparison */}
-      <section className="grid gap-4 lg:grid-cols-2">
+      {/* Side-by-Side Branch Comparison (or Single Branch Summary for Branch Manager) */}
+      <section className={isBranchManager ? "grid gap-4" : "grid gap-4 lg:grid-cols-2"}>
         {[
           {
             code: "GENSAN" as const,
@@ -983,7 +1170,13 @@ export default function OwnerDashboardClient({
             allTime: kpis.allTime.malungon,
             badgeClass: "bg-[#065F46] text-white",
           },
-        ].map((branch) => (
+        ]
+          .filter((branch) =>
+            isBranchManager && lockedBranchCode
+              ? branch.code === lockedBranchCode
+              : true
+          )
+          .map((branch) => (
           <div
             key={branch.code}
             className="rounded-xl border border-[#DFD7C8] bg-white p-6 shadow-xs"
@@ -1000,12 +1193,14 @@ export default function OwnerDashboardClient({
                   {branch.code}
                 </span>
               </div>
-              <Link
-                href={`/owner/audit?branch_code=${branch.code}`}
-                className="inline-flex min-h-[44px] items-center text-xs font-semibold text-[#1B2A4A] underline-offset-2 hover:underline"
-              >
-                View Entries &rarr;
-              </Link>
+              {!isBranchManager && (
+                <Link
+                  href={`/owner/audit?branch_code=${branch.code}`}
+                  className="inline-flex min-h-[44px] items-center text-xs font-semibold text-[#1B2A4A] underline-offset-2 hover:underline"
+                >
+                  View Entries &rarr;
+                </Link>
+              )}
             </div>
 
             {branch.book && (
@@ -1078,7 +1273,11 @@ export default function OwnerDashboardClient({
         ) : (
           <div className="divide-y divide-[#DFD7C8]">
             {visibleEntries.map((entry) => (
-              <EntrySummaryRow key={entry.id} entry={entry} />
+              <EntrySummaryRow
+                key={entry.id}
+                entry={entry}
+                isBranchManager={isBranchManager}
+              />
             ))}
           </div>
         )}
@@ -1127,8 +1326,21 @@ export default function OwnerDashboardClient({
                   </div>
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B]">
                     <span>
-                      GenSan: <strong>{item.gensan_entries}</strong> &bull;
-                      Malungon: <strong>{item.malungon_entries}</strong>
+                      {isBranchManager && lockedBranchCode ? (
+                        <>
+                          {effectiveBranchName}:{" "}
+                          <strong>
+                            {lockedBranchCode === "GENSAN"
+                              ? item.gensan_entries
+                              : item.malungon_entries}
+                          </strong>
+                        </>
+                      ) : (
+                        <>
+                          GenSan: <strong>{item.gensan_entries}</strong> &bull;
+                          Malungon: <strong>{item.malungon_entries}</strong>
+                        </>
+                      )}
                     </span>
                     <span className="inline-flex items-center gap-1 font-mono font-semibold tabular-nums text-[#065F46]">
                       <PhilippinePeso className="h-3.5 w-3.5" />
@@ -1191,38 +1403,50 @@ export default function OwnerDashboardClient({
       {/* Modal 1: Entries / For Lawyer Review */}
       {activeModal === "entries" && (
         <DashboardModalShell
-          title="Entries & Lawyer Review"
+          title={
+            isBranchManager
+              ? `Recent Entries — ${effectiveBranchName}`
+              : "Entries & Lawyer Review"
+          }
           countLabel={`${filteredModalEntries.length} / ${modalEntries.length} entries`}
           onClose={() => setActiveModal(null)}
           footerLinkHref="/owner/audit"
-          footerLinkLabel="Open Master Audit"
+          footerLinkLabel={
+            isBranchManager ? "View Master Audit" : "Open Master Audit"
+          }
           filterBar={
             <div className="space-y-2.5">
-              <div className="flex flex-wrap gap-2">
-                {(
-                  [
-                    { value: "ALL", label: "All" },
-                    { value: "GENSAN", label: "GenSan Branch" },
-                    { value: "MALUNGON", label: "Malungon Branch" },
-                  ] as const
-                ).map((tab) => {
-                  const active = entryBranchFilter === tab.value;
-                  return (
-                    <button
-                      key={tab.value}
-                      type="button"
-                      onClick={() => setEntryBranchFilter(tab.value)}
-                      className={`inline-flex min-h-[44px] items-center justify-center rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-                        active
-                          ? "border-[#1B2A4A] bg-[#1B2A4A] text-white"
-                          : "border-[#DFD7C8] bg-white text-[#1B2A4A] hover:bg-[#F4EFE4]"
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
+              {isBranchManager ? (
+                <div className="inline-flex items-center rounded-full border border-[#B48A3E]/60 bg-[#FBF5E8] px-3 py-1 text-xs font-semibold text-[#78350F]">
+                  Showing {effectiveBranchName} Only
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { value: "ALL", label: "All" },
+                      { value: "GENSAN", label: "GenSan Branch" },
+                      { value: "MALUNGON", label: "Malungon Branch" },
+                    ] as const
+                  ).map((tab) => {
+                    const active = entryBranchFilter === tab.value;
+                    return (
+                      <button
+                        key={tab.value}
+                        type="button"
+                        onClick={() => setEntryBranchFilter(tab.value)}
+                        className={`inline-flex min-h-[44px] items-center justify-center rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                          active
+                            ? "border-[#1B2A4A] bg-[#1B2A4A] text-white"
+                            : "border-[#DFD7C8] bg-white text-[#1B2A4A] hover:bg-[#F4EFE4]"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#64748B]" />
@@ -1254,6 +1478,7 @@ export default function OwnerDashboardClient({
               <EntrySummaryRow
                 key={entry.id}
                 entry={entry}
+                isBranchManager={isBranchManager}
                 onNavigate={() => setActiveModal(null)}
               />
             ))
@@ -1268,7 +1493,9 @@ export default function OwnerDashboardClient({
           countLabel={`${filteredModalActs.length} / ${actBreakdown.length} types`}
           onClose={() => setActiveModal(null)}
           footerLinkHref="/owner/audit"
-          footerLinkLabel="Open Master Audit"
+          footerLinkLabel={
+            isBranchManager ? "View Master Audit" : "Open Master Audit"
+          }
           filterBar={
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#64748B]" />
@@ -1299,8 +1526,21 @@ export default function OwnerDashboardClient({
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B]">
                   <span>
-                    GenSan: <strong>{item.gensan_entries}</strong> &bull;
-                    Malungon: <strong>{item.malungon_entries}</strong>
+                    {isBranchManager && lockedBranchCode ? (
+                      <>
+                        {effectiveBranchName}:{" "}
+                        <strong>
+                          {lockedBranchCode === "GENSAN"
+                            ? item.gensan_entries
+                            : item.malungon_entries}
+                        </strong>
+                      </>
+                    ) : (
+                      <>
+                        GenSan: <strong>{item.gensan_entries}</strong> &bull;
+                        Malungon: <strong>{item.malungon_entries}</strong>
+                      </>
+                    )}
                   </span>
                   <span className="inline-flex items-center gap-1 font-mono font-semibold tabular-nums text-[#065F46]">
                     <PhilippinePeso className="h-3.5 w-3.5" />
@@ -1319,8 +1559,10 @@ export default function OwnerDashboardClient({
           title="Activity & Security Logs"
           countLabel={`${filteredModalLogs.length} / ${modalLogs.length} recent${totalLogsCount > modalLogs.length ? ` (${totalLogsCount} total)` : ""}`}
           onClose={() => setActiveModal(null)}
-          footerLinkHref="/owner/devices"
-          footerLinkLabel="Manage Authorized Devices"
+          footerLinkHref={isBranchManager ? undefined : "/owner/devices"}
+          footerLinkLabel={
+            isBranchManager ? undefined : "Manage Authorized Devices"
+          }
           filterBar={
             <div className="space-y-2.5">
               <div className="flex flex-wrap gap-2">
@@ -1392,35 +1634,43 @@ export default function OwnerDashboardClient({
               : `${periodSummary.totalEntries} ${periodSummary.totalEntries === 1 ? "entry" : "entries"}`
           }
           onClose={() => setActiveModal(null)}
-          footerLinkHref={`/owner/audit?branch=${modalBranch}&period=${selectedPeriod}${modalPaymentFilter !== "ALL" ? `&payment_type=${modalPaymentFilter}` : ""}`}
-          footerLinkLabel="Open in Master Audit"
+          footerLinkHref={`/owner/audit?branch=${isBranchManager && lockedBranchCode ? lockedBranchCode : modalBranch}&period=${selectedPeriod}${modalPaymentFilter !== "ALL" ? `&payment_type=${modalPaymentFilter}` : ""}`}
+          footerLinkLabel={
+            isBranchManager ? "View in Master Audit" : "Open in Master Audit"
+          }
           filterBar={
             <div className="space-y-2">
-              <div className="flex flex-wrap gap-2">
-                {(
-                  [
-                    { value: "ALL", label: "All Branches" },
-                    { value: "GENSAN", label: "GenSan Branch" },
-                    { value: "MALUNGON", label: "Malungon Branch" },
-                  ] as const
-                ).map((tab) => {
-                  const active = modalBranch === tab.value;
-                  return (
-                    <button
-                      key={tab.value}
-                      type="button"
-                      onClick={() => handleSelectModalBranch(tab.value)}
-                      className={`inline-flex min-h-[44px] items-center justify-center rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-                        active
-                          ? "border-[#1B2A4A] bg-[#1B2A4A] text-white"
-                          : "border-[#DFD7C8] bg-white text-[#1B2A4A] hover:bg-[#F4EFE4]"
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
+              {isBranchManager ? (
+                <div className="inline-flex items-center rounded-full border border-[#B48A3E]/60 bg-[#FBF5E8] px-3 py-1 text-xs font-semibold text-[#78350F]">
+                  Showing {effectiveBranchName} Only
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { value: "ALL", label: "All Branches" },
+                      { value: "GENSAN", label: "GenSan Branch" },
+                      { value: "MALUNGON", label: "Malungon Branch" },
+                    ] as const
+                  ).map((tab) => {
+                    const active = modalBranch === tab.value;
+                    return (
+                      <button
+                        key={tab.value}
+                        type="button"
+                        onClick={() => handleSelectModalBranch(tab.value)}
+                        className={`inline-flex min-h-[44px] items-center justify-center rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                          active
+                            ? "border-[#1B2A4A] bg-[#1B2A4A] text-white"
+                            : "border-[#DFD7C8] bg-white text-[#1B2A4A] hover:bg-[#F4EFE4]"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="flex flex-wrap gap-2">
                 {(
@@ -1542,6 +1792,7 @@ export default function OwnerDashboardClient({
               <EntrySummaryRow
                 key={entry.id}
                 entry={entry}
+                isBranchManager={isBranchManager}
                 onNavigate={() => setActiveModal(null)}
               />
             ))

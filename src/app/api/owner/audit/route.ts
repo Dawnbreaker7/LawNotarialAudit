@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireApprovedOwnerApi } from "@/lib/owner/auth";
+import { requireOwnerOrBranchManagerApi } from "@/lib/owner/auth";
 import { queryOwnerAuditData } from "@/lib/owner/audit";
 
 export const preferredRegion = "sin1";
 
 export async function GET(request: NextRequest) {
   try {
-    const auth = await requireApprovedOwnerApi();
+    const auth = await requireOwnerOrBranchManagerApi();
     if (auth.error) return auth.error;
 
     const sp = request.nextUrl.searchParams;
@@ -21,8 +21,13 @@ export async function GET(request: NextRequest) {
     const page =
       rawPage && Number.isFinite(Number(rawPage)) ? Number(rawPage) : undefined;
 
+    const isBranchManager = auth.valid.role === "branch_manager";
+
     const data = await queryOwnerAuditData({
-      branch_code: sp.get("branch_code") ?? undefined,
+      branch_code: isBranchManager
+        ? auth.valid.branch.branch_code
+        : (sp.get("branch_code") ?? undefined),
+      scopedBranchId: isBranchManager ? auth.valid.branch.id : undefined,
       book_id: sp.get("book_id") ?? undefined,
       date_from: sp.get("date_from") ?? undefined,
       date_to: sp.get("date_to") ?? undefined,

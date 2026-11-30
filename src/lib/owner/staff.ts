@@ -1,6 +1,6 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getBranchDisplayName } from "@/lib/auth/session";
-import type { OperatingBranchCode } from "@/types/database";
+import type { OperatingBranchCode, StaffAccountRole } from "@/types/database";
 
 export interface OwnerStaffMember {
   id: string;
@@ -9,6 +9,7 @@ export interface OwnerStaffMember {
   branch_name: string;
   full_name: string;
   username: string;
+  role: StaffAccountRole;
   is_active: boolean;
   created_at: string;
   revoked_at: string | null;
@@ -37,7 +38,7 @@ export async function fetchOwnerStaffSnapshot(): Promise<{
     supabase
       .from("branch_users")
       .select(
-        "id, branch_id, full_name, username, is_active, created_at, revoked_at"
+        "id, branch_id, full_name, username, role, is_active, created_at, revoked_at"
       )
       .order("is_active", { ascending: false })
       .order("created_at", { ascending: false }),
@@ -82,6 +83,7 @@ export async function fetchOwnerStaffSnapshot(): Promise<{
       branch_name: branch.branch_name,
       full_name: row.full_name,
       username: row.username,
+      role: row.role === "branch_manager" ? "branch_manager" : "encoder",
       is_active: Boolean(row.is_active),
       created_at: row.created_at,
       revoked_at: row.revoked_at ?? null,

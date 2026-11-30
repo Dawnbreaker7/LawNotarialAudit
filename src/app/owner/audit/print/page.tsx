@@ -13,8 +13,13 @@ export default async function OwnerAuditPrintPage({
   searchParams,
 }: OwnerAuditPrintPageProps) {
   const valid = await getValidSession({ touchLastSeen: false });
-  if (!valid || valid.branch.role !== "owner") {
+  if (!valid) {
     redirect("/login");
+  }
+  if (valid.role !== "owner") {
+    redirect(
+      valid.role === "branch_manager" ? "/owner/dashboard" : "/branch/register"
+    );
   }
 
   const params = await searchParams;

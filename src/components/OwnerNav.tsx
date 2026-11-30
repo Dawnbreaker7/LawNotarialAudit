@@ -15,13 +15,18 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { prefetchOwnerTab } from "@/lib/client/tabCache";
+import type { SessionRole } from "@/types/database";
 
 interface OwnerNavProps {
+  role?: SessionRole;
+  branchName?: string | null;
+  staffName?: string | null;
   deviceLabel: string;
   isDev?: boolean;
 }
 
-const NAV_ITEMS = [
+const OWNER_NAV_ITEMS = [
   { href: "/owner/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/owner/audit", label: "Master Audit", icon: ClipboardList },
   { href: "/owner/books", label: "Books & Notary", icon: BookOpen },
@@ -33,12 +38,26 @@ const NAV_ITEMS = [
   { href: "/owner/settings", label: "Branch Settings", icon: Building2 },
 ] as const;
 
+const MANAGER_NAV_ITEMS = [
+  { href: "/owner/dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/owner/audit", label: "Master Register Audit", icon: ClipboardList },
+] as const;
+
 export default function OwnerNav({
+  role = "owner",
+  branchName = null,
+  staffName = null,
   deviceLabel,
   isDev = false,
 }: OwnerNavProps) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const isManager = role === "branch_manager";
+  const navItems = isManager ? MANAGER_NAV_ITEMS : OWNER_NAV_ITEMS;
+  const headerSubtitle = isManager
+    ? `${staffName ? `${staffName} • ` : ""}${deviceLabel}`
+    : deviceLabel;
 
   return (
     <header className="sticky top-0 z-40 border-b-2 border-[#B48A3E] bg-[#1B2A4A] text-white shadow-xs print:hidden">
@@ -54,16 +73,21 @@ export default function OwnerNav({
             <div className="min-w-0 leading-tight">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="truncate font-serif text-sm font-bold tracking-tight text-white">
-                  Owner Audit Portal
+                  {isManager ? "Branch Manager Portal" : "Owner Audit Portal"}
                 </span>
-                {isDev && (
+                {isManager && branchName && (
+                  <span className="inline-flex shrink-0 items-center rounded-full border border-[#DFBE78]/60 bg-[#121D36] px-2.5 py-0.5 text-xs font-semibold text-[#F4DDA8]">
+                    Branch Manager &bull; {branchName}
+                  </span>
+                )}
+                {!isManager && isDev && (
                   <span className="inline-flex shrink-0 items-center rounded-full border border-amber-300 bg-[#FFFBEB] px-2 py-0.5 text-xs font-bold tracking-wide text-[#78350F]">
                     DEV SANDBOX
                   </span>
                 )}
               </div>
               <div className="truncate text-xs font-medium text-slate-300">
-                {deviceLabel}
+                {headerSubtitle}
               </div>
             </div>
           </Link>
@@ -71,7 +95,7 @@ export default function OwnerNav({
 
         {/* Unfolded / Desktop Navigation (>= 768px) */}
         <nav className="hidden items-center gap-1 md:flex">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const active =
               pathname === item.href ||
@@ -82,6 +106,9 @@ export default function OwnerNav({
               <Link
                 key={item.href}
                 href={item.href}
+                onMouseEnter={() => void prefetchOwnerTab(item.href, role)}
+                onFocus={() => void prefetchOwnerTab(item.href, role)}
+                onPointerDown={() => void prefetchOwnerTab(item.href, role)}
                 className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-medium transition lg:px-3 lg:text-sm ${
                   active
                     ? "border border-[#B48A3E]/60 bg-[#121D36] text-[#F4DDA8]"
@@ -96,7 +123,7 @@ export default function OwnerNav({
         </nav>
 
         <div className="flex shrink-0 items-center gap-2">
-          {isDev && (
+          {!isManager && isDev && (
             <Link
               href="/branch/register"
               className="hidden min-h-[44px] items-center gap-1.5 rounded-lg border border-amber-300/80 bg-[#FFFBEB] px-3 py-2 text-xs font-semibold text-[#78350F] transition hover:bg-amber-100 md:inline-flex"
@@ -135,9 +162,9 @@ export default function OwnerNav({
         </div>
       </div>
 
-          {/* Quick Horizontal Scroll Tabs on Folded Cover Screen (< 768px) */}
+      {/* Quick Horizontal Scroll Tabs on Folded Cover Screen (< 768px) */}
       <div className="flex gap-1.5 overflow-x-auto border-t border-white/10 bg-[#15213B] px-3 py-2 md:hidden">
-        {isDev && (
+        {!isManager && isDev && (
           <Link
             href="/branch/register"
             onClick={() => setMobileOpen(false)}
@@ -147,7 +174,7 @@ export default function OwnerNav({
             <span className="whitespace-nowrap">Branch Register</span>
           </Link>
         )}
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const Icon = item.icon;
           const active =
             pathname === item.href ||
@@ -158,6 +185,9 @@ export default function OwnerNav({
             <Link
               key={item.href}
               href={item.href}
+              onMouseEnter={() => void prefetchOwnerTab(item.href, role)}
+              onFocus={() => void prefetchOwnerTab(item.href, role)}
+              onPointerDown={() => void prefetchOwnerTab(item.href, role)}
               onClick={() => setMobileOpen(false)}
               className={`inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
                 active
@@ -176,7 +206,7 @@ export default function OwnerNav({
       {mobileOpen && (
         <div className="border-t border-white/10 bg-[#15213B] px-4 py-3 md:hidden">
           <nav className="space-y-1">
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const Icon = item.icon;
               const active =
                 pathname === item.href ||
@@ -187,6 +217,9 @@ export default function OwnerNav({
                 <Link
                   key={item.href}
                   href={item.href}
+                  onMouseEnter={() => void prefetchOwnerTab(item.href, role)}
+                  onFocus={() => void prefetchOwnerTab(item.href, role)}
+                  onPointerDown={() => void prefetchOwnerTab(item.href, role)}
                   onClick={() => setMobileOpen(false)}
                   className={`flex min-h-[44px] items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium ${
                     active
