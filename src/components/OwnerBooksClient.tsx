@@ -4,9 +4,12 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   BookOpen,
   CheckCircle2,
+  Lock,
   Pencil,
   Plus,
   ShieldAlert,
+  Trash2,
+  Unlock,
   X,
 } from "lucide-react";
 import OwnerBooksLoading from "@/app/owner/books/loading";
@@ -22,7 +25,10 @@ import {
   setCached,
 } from "@/lib/client/tabCache";
 import type { OwnerBookRow, OwnerBranchSummary } from "@/lib/owner/books";
-import type { OperatingBranchCode } from "@/types/database";
+import type {
+  BookDisabledRange,
+  OperatingBranchCode,
+} from "@/types/database";
 
 interface BooksApiPayload {
   branches: OwnerBranchSummary[];
@@ -55,6 +61,18 @@ interface NewBookFormState {
   series_year: string;
   is_active: boolean;
 }
+
+interface RangeDraftState {
+  startEntry: string;
+  endEntry: string;
+  reason: string;
+}
+
+const EMPTY_RANGE_DRAFT: RangeDraftState = {
+  startEntry: "",
+  endEntry: "",
+  reason: "",
+};
 
 function formatDate(isoOrDate: string | null): string {
   if (!isoOrDate) return "Not set";
@@ -96,6 +114,9 @@ export default function OwnerBooksClient({
     is_active: true,
   });
 
+  const [rangeForms, setRangeForms] = useState<Record<string, RangeDraftState>>(
+    {}
+  );
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -291,6 +312,180 @@ export default function OwnerBooksClient({
     }
   }
 
+  function getRangeDraft(bookId: string): RangeDraftState {
+    return rangeForms[bookId] ?? EMPTY_RANGE_DRAFT;
+  }
+
+  function updateRangeDraft(bookId: string, patch: Partial<RangeDraftState>) {
+    setRangeForms((prev) => ({
+      ...prev,
+      [bookId]: {
+        ...(prev[bookId] ?? EMPTY_RANGE_DRAFT),
+        ...patch,
+      },
+    }));
+  }
+
+  function applyBookRangesUpdate(
+    bookId: string,
+    updater: (ranges: BookDisabledRange[]) => BookDisabledRange[]
+  ) {
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      const nextBooks = prev.books.map((item) =>
+        item.id === bookId
+          ? {
+              ...item,
+              disabled_ranges: updater(item.disabled_ranges ?? []).sort(
+                (a, b) => a.start_entry - b.start_entry
+              ),
+            }
+          : item
+      );
+      return {
+        branches: prev.branches,
+        books: nextBooks,
+      };
+    });
+    invalidateCache(TAB_CACHE_KEYS.books);
+  }
+
+  async function handleAddDisabledRange(book: OwnerBookRow, e: FormEvent) {
+    e.preventDefault();
+    const draft = getRangeDraft(book.id);
+    const startEntry = Number(draft.startEntry);
+    const endEntry = Number(draft.endEntry);
+
+    if (
+      !Number.isInteger(startEntry) ||
+      !Number.isInteger(endEntry) ||
+      startEntry < 1 ||
+      endEntry > 525 ||
+      startEntry > endEntry
+    ) {
+      setErrorMsg(
+        "Entry range must satisfy 1 <= From Entry <= To Entry <= 525."
+      );
+      return;
+    }
+
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch("/api/owner/books/ranges", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bookId: book.id,
+          startEntry,
+          endEntry,
+          reason: draft.reason.trim() || null,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        range?: BookDisabledRange;
+        error?: string;
+      };
+      if (!res.ok || !data.range) {
+        setErrorMsg(data.error ?? "Failed to disable entry range.");
+        return;
+      }
+
+      const created = data.range;
+      applyBookRangesUpdate(book.id, (prev) => [...prev, created]);
+      setRangeForms((prev) => ({
+        ...prev,
+        [book.id]: EMPTY_RANGE_DRAFT,
+      }));
+      setSuccessMsg(
+        `Disabled Entries ${created.start_entry}–${created.end_entry} on Book ${book.book_no} (${book.branch_name}).`
+      );
+    } catch {
+      setErrorMsg("Network error while disabling entry range.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggleRange(
+    book: OwnerBookRow,
+    range: BookDisabledRange
+  ) {
+    const nextDisabled = !range.is_disabled;
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch("/api/owner/books/ranges", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          rangeId: range.id,
+          isDisabled: nextDisabled,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        range?: BookDisabledRange;
+        error?: string;
+      };
+      if (!res.ok || !data.range) {
+        setErrorMsg(data.error ?? "Failed to update range status.");
+        return;
+      }
+
+      const updated = data.range;
+      applyBookRangesUpdate(book.id, (prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+      setSuccessMsg(
+        updated.is_disabled
+          ? `Disabled Entries ${updated.start_entry}–${updated.end_entry} again on Book ${book.book_no}.`
+          : `Enabled Entries ${updated.start_entry}–${updated.end_entry} for backfilling on Book ${book.book_no}.`
+      );
+    } catch {
+      setErrorMsg("Network error while updating entry range.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteRange(
+    book: OwnerBookRow,
+    range: BookDisabledRange
+  ) {
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch(
+        `/api/owner/books/ranges?id=${encodeURIComponent(range.id)}`,
+        {
+          method: "DELETE",
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        deleted?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.deleted) {
+        setErrorMsg(data.error ?? "Failed to remove entry range.");
+        return;
+      }
+
+      applyBookRangesUpdate(book.id, (prev) =>
+        prev.filter((item) => item.id !== range.id)
+      );
+      setSuccessMsg(
+        `Removed range rule for Entries ${range.start_entry}–${range.end_entry} on Book ${book.book_no}.`
+      );
+    } catch {
+      setErrorMsg("Network error while removing entry range.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!snapshot) {
     if (errorMsg) {
       return (
@@ -379,91 +574,272 @@ export default function OwnerBooksClient({
                     No books created yet for {branch.branch_name}.
                   </p>
                 ) : (
-                  branchBooks.map((book) => (
-                    <div
-                      key={book.id}
-                      className="flex flex-wrap items-center justify-between gap-4 px-6 py-4"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-base font-bold tabular-nums text-[#1B2A4A]">
-                            Book No. {book.book_no} &bull; Series of{" "}
-                            {book.series_year}
-                          </span>
-                          {book.is_active ? (
-                            <span className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
-                              Active Book
-                            </span>
-                          ) : (
-                            <span className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                              Archived / Inactive
-                            </span>
-                          )}
-                          <span className="rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 font-mono text-xs tabular-nums text-slate-700">
-                            {book.entry_count} / 525 entries (Pages 2&ndash;106)
-                          </span>
-                          {book.entry_count >= 525 && (
-                            <span className="rounded-full border border-red-300 bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
-                              Full (525/525)
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1.5 h-2 w-full max-w-xs overflow-hidden rounded-full bg-[#EAE3D5]">
-                          <div
-                            className={`h-full rounded-full transition-all ${
-                              book.entry_count >= 525
-                                ? "bg-[#991B1B]"
-                                : "bg-[#1B2A4A]"
-                            }`}
-                            style={{
-                              width: `${Math.min(100, Math.round((book.entry_count / 525) * 100))}%`,
-                            }}
-                          />
-                        </div>
-                        <div className="text-sm text-slate-700">
-                          <strong>Notary Public:</strong> {book.notary_name} &bull;{" "}
-                          <strong>Jurisdiction:</strong> {book.jurisdiction}
-                        </div>
-                        <div className="font-mono text-xs tabular-nums text-slate-600">
-                          Appointment: {formatDate(book.appointment_date)} &bull;
-                          Commission Expiry: {formatDate(book.commission_expiry)}
-                        </div>
-                      </div>
+                  branchBooks.map((book) => {
+                    const rangeDraft = getRangeDraft(book.id);
+                    const disabledRanges = book.disabled_ranges ?? [];
 
-                      <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
-                        {!book.is_active && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleSetActive(book)}
-                            className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 sm:w-auto"
+                    return (
+                      <div key={book.id} className="space-y-4 px-6 py-5">
+                        <div className="flex flex-wrap items-center justify-between gap-4">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-base font-bold tabular-nums text-[#1B2A4A]">
+                                Book No. {book.book_no} &bull; Series of{" "}
+                                {book.series_year}
+                              </span>
+                              {book.is_active ? (
+                                <span className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
+                                  Active Book
+                                </span>
+                              ) : (
+                                <span className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                                  Archived / Inactive
+                                </span>
+                              )}
+                              <span className="rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 font-mono text-xs tabular-nums text-slate-700">
+                                {book.entry_count} / 525 entries (Pages
+                                2&ndash;106)
+                              </span>
+                              {book.entry_count >= 525 && (
+                                <span className="rounded-full border border-red-300 bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
+                                  Full (525/525)
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1.5 h-2 w-full max-w-xs overflow-hidden rounded-full bg-[#EAE3D5]">
+                              <div
+                                className={`h-full rounded-full transition-all ${
+                                  book.entry_count >= 525
+                                    ? "bg-[#991B1B]"
+                                    : "bg-[#1B2A4A]"
+                                }`}
+                                style={{
+                                  width: `${Math.min(100, Math.round((book.entry_count / 525) * 100))}%`,
+                                }}
+                              />
+                            </div>
+                            <div className="text-sm text-slate-700">
+                              <strong>Notary Public:</strong> {book.notary_name}{" "}
+                              &bull; <strong>Jurisdiction:</strong>{" "}
+                              {book.jurisdiction}
+                            </div>
+                            <div className="font-mono text-xs tabular-nums text-slate-600">
+                              Appointment: {formatDate(book.appointment_date)}{" "}
+                              &bull; Commission Expiry:{" "}
+                              {formatDate(book.commission_expiry)}
+                            </div>
+                          </div>
+
+                          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+                            {!book.is_active && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSetActive(book)}
+                                className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 sm:w-auto"
+                              >
+                                Set Active
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                setEditModal({
+                                  book,
+                                  notary_name: book.notary_name,
+                                  jurisdiction: book.jurisdiction,
+                                  appointment_date: book.appointment_date ?? "",
+                                  commission_expiry:
+                                    book.commission_expiry ?? "",
+                                  book_no: String(book.book_no),
+                                  series_year: String(book.series_year),
+                                  is_active: book.is_active,
+                                })
+                              }
+                              className="inline-flex min-h-[44px] w-full items-center justify-center gap-1 rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 text-xs font-semibold text-[#1B2A4A] hover:bg-[#FAF7F1] sm:w-auto"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              Edit Details
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Book Section & Lapse Range Controls */}
+                        <div className="rounded-xl border border-[#DFD7C8] bg-[#FAF7F1]/80 p-4">
+                          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-[#1B2A4A]">
+                                <Lock className="h-4 w-4 text-[#9A722C]" />
+                                Book Section &amp; Lapse Range Controls
+                              </h3>
+                              <p className="text-xs text-slate-600">
+                                Temporarily disable lapsed entry ranges while
+                                encoders continue ahead, then re-enable when
+                                ready for backfilling.
+                              </p>
+                            </div>
+                          </div>
+
+                          <form
+                            onSubmit={(e) => void handleAddDisabledRange(book, e)}
+                            className="grid gap-2.5 sm:grid-cols-12 sm:items-end"
                           >
-                            Set Active
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            setEditModal({
-                              book,
-                              notary_name: book.notary_name,
-                              jurisdiction: book.jurisdiction,
-                              appointment_date: book.appointment_date ?? "",
-                              commission_expiry: book.commission_expiry ?? "",
-                              book_no: String(book.book_no),
-                              series_year: String(book.series_year),
-                              is_active: book.is_active,
-                            })
-                          }
-                          className="inline-flex min-h-[44px] w-full items-center justify-center gap-1 rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 text-xs font-semibold text-[#1B2A4A] hover:bg-[#FAF7F1] sm:w-auto"
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          Edit Details
-                        </button>
+                            <div className="sm:col-span-2">
+                              <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                From Entry #
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                max={525}
+                                step={1}
+                                required
+                                placeholder="1"
+                                value={rangeDraft.startEntry}
+                                onChange={(e) =>
+                                  updateRangeDraft(book.id, {
+                                    startEntry: e.target.value,
+                                  })
+                                }
+                                className="min-h-[44px] w-full rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 font-mono text-base tabular-nums text-[#1B2A4A] md:text-sm"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                To Entry #
+                              </label>
+                              <input
+                                type="number"
+                                min={1}
+                                max={525}
+                                step={1}
+                                required
+                                placeholder="15"
+                                value={rangeDraft.endEntry}
+                                onChange={(e) =>
+                                  updateRangeDraft(book.id, {
+                                    endEntry: e.target.value,
+                                  })
+                                }
+                                className="min-h-[44px] w-full rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 font-mono text-base tabular-nums text-[#1B2A4A] md:text-sm"
+                              />
+                            </div>
+                            <div className="sm:col-span-5">
+                              <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                                Note / Lapse Reason
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="Lapsed entries — pending old records"
+                                value={rangeDraft.reason}
+                                onChange={(e) =>
+                                  updateRangeDraft(book.id, {
+                                    reason: e.target.value,
+                                  })
+                                }
+                                className="min-h-[44px] w-full rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 text-base text-[#1B2A4A] md:text-sm"
+                              />
+                            </div>
+                            <div className="sm:col-span-3">
+                              <button
+                                type="submit"
+                                disabled={busy}
+                                className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#121D36] disabled:opacity-50"
+                              >
+                                <Lock className="h-3.5 w-3.5 text-[#DFBE78]" />
+                                Disable Range
+                              </button>
+                            </div>
+                          </form>
+
+                          {disabledRanges.length > 0 && (
+                            <div className="mt-3 space-y-2 border-t border-[#EAE3D5] pt-3">
+                              {disabledRanges.map((range) => {
+                                const startPage =
+                                  Math.ceil(range.start_entry / 5) + 1;
+                                const endPage =
+                                  Math.ceil(range.end_entry / 5) + 1;
+
+                                return (
+                                  <div
+                                    key={range.id}
+                                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#DFD7C8] bg-white px-3.5 py-2.5"
+                                  >
+                                    <div className="min-w-0 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-mono text-xs font-bold tabular-nums text-[#1B2A4A]">
+                                          Entries {range.start_entry}&ndash;
+                                          {range.end_entry}
+                                        </span>
+                                        <span className="font-mono text-xs tabular-nums text-slate-600">
+                                          (Pages {startPage}&ndash;{endPage})
+                                        </span>
+                                        {range.is_disabled ? (
+                                          <span className="inline-flex items-center gap-1 rounded-full border border-red-300 bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
+                                            <Lock className="h-3 w-3" />
+                                            Disabled (Locked)
+                                          </span>
+                                        ) : (
+                                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-[#ECFDF5] px-2.5 py-0.5 text-xs font-semibold text-[#065F46]">
+                                            <Unlock className="h-3 w-3" />
+                                            Enabled (Open for Backfill)
+                                          </span>
+                                        )}
+                                      </div>
+                                      {range.reason && (
+                                        <p className="text-xs text-slate-600">
+                                          {range.reason}
+                                        </p>
+                                      )}
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          void handleToggleRange(book, range)
+                                        }
+                                        className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                                          range.is_disabled
+                                            ? "border-emerald-300 bg-[#ECFDF5] text-[#065F46] hover:bg-emerald-100"
+                                            : "border-amber-300 bg-[#FFFBEB] text-[#78350F] hover:bg-amber-100"
+                                        }`}
+                                      >
+                                        {range.is_disabled ? (
+                                          <>
+                                            <Unlock className="h-3.5 w-3.5" />
+                                            Enable for Backfill
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Lock className="h-3.5 w-3.5" />
+                                            Disable Again
+                                          </>
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        aria-label={`Remove range ${range.start_entry} to ${range.end_entry}`}
+                                        onClick={() =>
+                                          void handleDeleteRange(book, range)
+                                        }
+                                        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-red-200 bg-white text-red-700 transition hover:bg-red-50 disabled:opacity-50"
+                                      >
+                                        <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </section>

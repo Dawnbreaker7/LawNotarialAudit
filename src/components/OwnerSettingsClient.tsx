@@ -8,7 +8,9 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Pencil,
   RotateCcw,
+  Save,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
@@ -52,6 +54,21 @@ interface OwnerSettingsClientProps {
 type SettingsTab = "staff" | "security";
 type BranchFilterTab = "ALL" | "GENSAN" | "MALUNGON";
 type RoleFilterTab = "ALL" | "branch_manager" | "encoder";
+
+const EDIT_USERNAME_REGEX = /^[A-Za-z0-9._-]{3,32}$/;
+
+const STAFF_ROLE_OPTIONS = [
+  {
+    value: "encoder",
+    title: "Branch Encoder",
+    desc: "Desktop register entry & uploads",
+  },
+  {
+    value: "branch_manager",
+    title: "Branch Manager",
+    desc: "Branch-scoped Dashboard & view-only Audit",
+  },
+] as const;
 
 const DATE_FORMATTER = new Intl.DateTimeFormat("en-PH", {
   year: "numeric",
@@ -113,6 +130,17 @@ export default function OwnerSettingsClient({
   const [showAddConfirm, setShowAddConfirm] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+
+  // Edit Staff Account Modal
+  const [editTarget, setEditTarget] = useState<OwnerStaffMember | null>(null);
+  const [editBranchId, setEditBranchId] = useState("");
+  const [editRole, setEditRole] = useState<StaffAccountRole>("encoder");
+  const [editFullName, setEditFullName] = useState("");
+  const [editUsername, setEditUsername] = useState("");
+  const [editNewPassword, setEditNewPassword] = useState("");
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
 
   // Reset Password Modal
   const [resetTarget, setResetTarget] = useState<OwnerStaffMember | null>(null);
@@ -179,6 +207,7 @@ export default function OwnerSettingsClient({
   useEffect(() => {
     const anyModalOpen =
       showAddModal ||
+      Boolean(editTarget) ||
       Boolean(resetTarget) ||
       Boolean(revokeTarget) ||
       Boolean(deleteTarget);
@@ -189,8 +218,9 @@ export default function OwnerSettingsClient({
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        if (creating || resetSaving || actionBusyId) return;
+        if (creating || editSaving || resetSaving || actionBusyId) return;
         setShowAddModal(false);
+        setEditTarget(null);
         setResetTarget(null);
         setRevokeTarget(null);
         setDeleteTarget(null);
@@ -204,10 +234,12 @@ export default function OwnerSettingsClient({
     };
   }, [
     showAddModal,
+    editTarget,
     resetTarget,
     revokeTarget,
     deleteTarget,
     creating,
+    editSaving,
     resetSaving,
     actionBusyId,
   ]);
@@ -437,6 +469,97 @@ export default function OwnerSettingsClient({
       setBannerError("Network error while restoring staff access.");
     } finally {
       setActionBusyId(null);
+    }
+  }
+
+  function openEditModal(member: OwnerStaffMember) {
+    setEditTarget(member);
+    setEditBranchId(member.branch_id);
+    setEditRole(member.role);
+    setEditFullName(member.full_name);
+    setEditUsername(member.username);
+    setEditNewPassword("");
+    setShowEditPassword(false);
+    setEditError(null);
+  }
+
+  async function handleSaveEditStaff(e: FormEvent) {
+    e.preventDefault();
+    if (!editTarget) return;
+
+    const trimmedName = editFullName.trim();
+    const trimmedUser = editUsername.trim();
+
+    setEditError(null);
+    setBannerError(null);
+    setBannerSuccess(null);
+
+    if (!editBranchId) {
+      setEditError("Please select an assigned branch.");
+      return;
+    }
+    if (!trimmedName || trimmedName.length > 100) {
+      setEditError("Staff name / label is required (max 100 characters).");
+      return;
+    }
+    if (!EDIT_USERNAME_REGEX.test(trimmedUser)) {
+      setEditError(
+        "Username must be 3–32 characters and use only letters, numbers, underscores, dots, or hyphens."
+      );
+      return;
+    }
+    if (editNewPassword.length > 0 && editNewPassword.length < 6) {
+      setEditError("New password must be at least 6 characters.");
+      return;
+    }
+
+    setEditSaving(true);
+    try {
+      const res = await fetch(`/api/owner/staff/${editTarget.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update",
+          full_name: trimmedName,
+          username: trimmedUser,
+          role: editRole,
+          branch_id: editBranchId,
+          ...(editNewPassword.length > 0
+            ? { password: editNewPassword }
+            : {}),
+        }),
+      });
+
+      const payload = (await res.json().catch(() => ({}))) as {
+        staff?: OwnerStaffMember;
+        error?: string;
+      };
+
+      if (!res.ok || !payload.staff) {
+        setEditError(payload.error ?? "Failed to update staff account.");
+        return;
+      }
+
+      const updatedStaff = payload.staff;
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              staff: prev.staff.map((item) =>
+                item.id === updatedStaff.id ? updatedStaff : item
+              ),
+            }
+          : prev
+      );
+      invalidateCache(TAB_CACHE_KEYS.staff);
+      invalidateCache(TAB_CACHE_KEYS.devices);
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
+      setEditTarget(null);
+      setBannerSuccess(`Account details updated for ${updatedStaff.full_name}.`);
+    } catch {
+      setEditError("Network error while updating staff account.");
+    } finally {
+      setEditSaving(false);
     }
   }
 
@@ -848,13 +971,22 @@ export default function OwnerSettingsClient({
                     </div>
 
                     <div className="mt-4 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => openEditModal(member)}
+                        className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-xs font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] disabled:opacity-50"
+                      >
+                        <Pencil className="h-3.5 w-3.5 text-[#1B2A4A]" />
+                        Edit
+                      </button>
                       {member.is_active ? (
                         <>
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => openResetModal(member)}
-                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-xs font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] disabled:opacity-50"
+                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-xs font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] disabled:opacity-50"
                           >
                             <KeyRound className="h-3.5 w-3.5 text-[#B48A3E]" />
                             Reset Password
@@ -863,7 +995,7 @@ export default function OwnerSettingsClient({
                             type="button"
                             disabled={isBusy}
                             onClick={() => setRevokeTarget(member)}
-                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
+                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
                           >
                             <UserX className="h-3.5 w-3.5" />
                             Remove Access
@@ -875,7 +1007,7 @@ export default function OwnerSettingsClient({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleRestoreStaff(member)}
-                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-[#ECFDF5] px-3 py-2 text-xs font-semibold text-[#065F46] transition hover:bg-emerald-100 disabled:opacity-50"
+                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-[#ECFDF5] px-3 py-2 text-xs font-semibold text-[#065F46] transition hover:bg-emerald-100 disabled:opacity-50"
                           >
                             <RotateCcw className="h-3.5 w-3.5" />
                             Restore Access
@@ -884,7 +1016,7 @@ export default function OwnerSettingsClient({
                             type="button"
                             disabled={isBusy}
                             onClick={() => setDeleteTarget(member)}
-                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
+                            className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-red-300 bg-white px-3 py-2 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                             Delete Permanently
@@ -982,13 +1114,22 @@ export default function OwnerSettingsClient({
                         </td>
                         <td className="whitespace-nowrap px-4 py-3.5 text-right">
                           <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => openEditModal(member)}
+                              className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#DFD7C8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] disabled:opacity-50"
+                            >
+                              <Pencil className="h-3.5 w-3.5 text-[#1B2A4A]" />
+                              Edit
+                            </button>
                             {member.is_active ? (
                               <>
                                 <button
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => openResetModal(member)}
-                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#DFD7C8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] disabled:opacity-50"
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#DFD7C8] bg-white px-3 py-1.5 text-xs font-semibold text-[#1B2A4A] transition hover:bg-[#FAF7F1] disabled:opacity-50"
                                 >
                                   <KeyRound className="h-3.5 w-3.5 text-[#B48A3E]" />
                                   Reset Password
@@ -997,7 +1138,7 @@ export default function OwnerSettingsClient({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => setRevokeTarget(member)}
-                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
                                 >
                                   <UserX className="h-3.5 w-3.5" />
                                   Remove Access
@@ -1009,7 +1150,7 @@ export default function OwnerSettingsClient({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => void handleRestoreStaff(member)}
-                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-[#ECFDF5] px-3 py-1.5 text-xs font-semibold text-[#065F46] transition hover:bg-emerald-100 disabled:opacity-50"
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-300 bg-[#ECFDF5] px-3 py-1.5 text-xs font-semibold text-[#065F46] transition hover:bg-emerald-100 disabled:opacity-50"
                                 >
                                   <RotateCcw className="h-3.5 w-3.5" />
                                   Restore Access
@@ -1018,7 +1159,7 @@ export default function OwnerSettingsClient({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => setDeleteTarget(member)}
-                                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
+                                  className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#7F1D1D] transition hover:bg-[#FEF2F2] disabled:opacity-50"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                   Delete Permanently
@@ -1092,20 +1233,7 @@ export default function OwnerSettingsClient({
                   Account Type
                 </label>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {(
-                    [
-                      {
-                        value: "encoder",
-                        title: "Branch Encoder",
-                        desc: "Desktop register entry & uploads",
-                      },
-                      {
-                        value: "branch_manager",
-                        title: "Branch Manager",
-                        desc: "Branch-scoped Dashboard & view-only Audit",
-                      },
-                    ] as const
-                  ).map((option) => {
+                  {STAFF_ROLE_OPTIONS.map((option) => {
                     const selected = addRole === option.value;
                     return (
                       <button
@@ -1295,6 +1423,211 @@ export default function OwnerSettingsClient({
               >
                 <UserPlus className="h-4 w-4 text-[#B48A3E]" />
                 {creating ? "Creating..." : "Create Account"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Edit Staff Account */}
+      {editTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-staff-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !editSaving) {
+              setEditTarget(null);
+            }
+          }}
+        >
+          <form
+            onSubmit={(e) => void handleSaveEditStaff(e)}
+            className="flex max-h-[88vh] w-[94vw] flex-col overflow-hidden rounded-xl border border-[#DFD7C8] bg-white shadow-xl sm:max-w-lg"
+          >
+            <div className="flex shrink-0 items-center justify-between border-b border-[#EAE3D5] bg-[#FAF7F1] px-5 py-4">
+              <div>
+                <h2
+                  id="edit-staff-modal-title"
+                  className="font-serif text-lg font-bold text-[#1B2A4A]"
+                >
+                  Edit Staff Account
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  Update name, login username, role, branch, or assign a new
+                  password.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditTarget(null)}
+                aria-label="Close modal"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-[#64748B] hover:bg-white hover:text-[#1B2A4A]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5">
+              {editError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-300 bg-[#FEF2F2] px-3.5 py-2.5 text-sm text-[#7F1D1D]"
+                >
+                  {editError}
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[#64748B]">
+                  Account Type
+                </label>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {STAFF_ROLE_OPTIONS.map((option) => {
+                    const selected = editRole === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => setEditRole(option.value)}
+                        className={`min-h-[44px] rounded-lg border px-3 py-2 text-left transition ${
+                          selected
+                            ? "border-[#1B2A4A] bg-[#FBF5E8] text-[#1B2A4A]"
+                            : "border-[#DFD7C8] bg-white text-[#475569] hover:bg-[#FAF7F1]"
+                        }`}
+                      >
+                        <div className="text-xs font-bold text-[#1B2A4A]">
+                          {option.title}
+                        </div>
+                        <div className="mt-0.5 text-xs text-[#64748B]">
+                          {option.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-staff-branch"
+                  className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[#64748B]"
+                >
+                  Assigned Branch
+                </label>
+                <select
+                  id="edit-staff-branch"
+                  value={editBranchId}
+                  onChange={(e) => setEditBranchId(e.target.value)}
+                  required
+                  className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-[#1C2434] focus:border-[#1B2A4A] focus:outline-none md:text-sm"
+                >
+                  {staffBranches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.branch_name} ({b.branch_code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-staff-name"
+                  className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[#64748B]"
+                >
+                  Staff Name / Label
+                </label>
+                <input
+                  id="edit-staff-name"
+                  type="text"
+                  required
+                  maxLength={100}
+                  value={editFullName}
+                  onChange={(e) => setEditFullName(e.target.value)}
+                  placeholder="e.g. Juan Dela Cruz — Front Desk"
+                  className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 text-base text-[#1C2434] placeholder:text-[#64748B] focus:border-[#1B2A4A] focus:outline-none md:text-sm"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-staff-username"
+                  className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[#64748B]"
+                >
+                  Username
+                </label>
+                <input
+                  id="edit-staff-username"
+                  type="text"
+                  required
+                  autoComplete="off"
+                  value={editUsername}
+                  onChange={(e) => setEditUsername(e.target.value)}
+                  placeholder="e.g. juan.gensan"
+                  className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-3 py-2 font-mono text-base text-[#1C2434] placeholder:text-[#64748B] focus:border-[#1B2A4A] focus:outline-none md:text-sm"
+                />
+                <p className="mt-1 text-xs text-[#64748B]">
+                  3&ndash;32 characters: letters, numbers, underscores, dots, or
+                  hyphens only.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-staff-password"
+                  className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[#64748B]"
+                >
+                  New Password (Optional)
+                </label>
+                <div className="relative">
+                  <input
+                    id="edit-staff-password"
+                    type={showEditPassword ? "text" : "password"}
+                    value={editNewPassword}
+                    onChange={(e) => setEditNewPassword(e.target.value)}
+                    placeholder="Leave blank to keep current password"
+                    className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white py-2 pl-3 pr-11 text-base text-[#1C2434] placeholder:text-[#64748B] focus:border-[#1B2A4A] focus:outline-none md:text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowEditPassword((prev) => !prev)}
+                    aria-label={
+                      showEditPassword ? "Hide password" : "Show password"
+                    }
+                    className="absolute inset-y-0 right-0 flex min-w-[44px] items-center justify-center text-[#64748B] hover:text-[#1B2A4A]"
+                  >
+                    {showEditPassword ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+                <p className="mt-1 text-xs text-[#64748B]">
+                  Changing username, role, branch, or password signs the staff
+                  member out of active sessions.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-[#EAE3D5] bg-[#FAF7F1] px-5 py-3.5">
+              <button
+                type="button"
+                disabled={editSaving}
+                onClick={() => setEditTarget(null)}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#DFD7C8] bg-white px-4 py-2 text-sm font-semibold text-[#1B2A4A] hover:bg-[#F4EFE4]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={editSaving}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#1B2A4A] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#121D36] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Save className="h-4 w-4 text-[#B48A3E]" />
+                {editSaving ? "Saving..." : "Save Changes"}
               </button>
             </div>
           </form>

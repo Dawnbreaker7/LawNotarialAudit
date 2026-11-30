@@ -7,6 +7,9 @@ import {
 } from "@/lib/auth/session";
 import {
   fetchActiveEntryLocksForBook,
+  fetchDisabledRangesForBook,
+  findDisabledRangeForEntry,
+  formatDisabledRangeErrorMessage,
   MAX_ENTRY_NUMBER,
 } from "@/lib/branch/register";
 
@@ -113,6 +116,35 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ released: true });
     }
 
+    const lockContext = {
+      currentLockToken: lockToken,
+      branchUserId: userId,
+    };
+
+    const disabledRanges = await fetchDisabledRangesForBook(bookRow.id, supabase);
+    const disabledMatch = findDisabledRangeForEntry(
+      entryNumber,
+      disabledRanges
+    );
+    if (disabledMatch) {
+      const lockedEntries = await fetchActiveEntryLocksForBook(
+        bookRow.id,
+        lockContext,
+        supabase
+      );
+      return NextResponse.json(
+        {
+          acquired: false,
+          reason: "disabled_by_owner",
+          error: formatDisabledRangeErrorMessage(entryNumber, disabledMatch),
+          disabled_range: disabledMatch,
+          disabledRanges,
+          lockedEntries,
+        },
+        { status: 423 }
+      );
+    }
+
     const { data: rpcResult, error: acquireError } = await supabase.rpc(
       "acquire_entry_lock",
       {
@@ -143,10 +175,7 @@ export async function POST(request: NextRequest) {
 
     const lockedEntries = await fetchActiveEntryLocksForBook(
       bookRow.id,
-      {
-        currentLockToken: lockToken,
-        branchUserId: userId,
-      },
+      lockContext,
       supabase
     );
 
@@ -159,6 +188,7 @@ export async function POST(request: NextRequest) {
           expires_at: expiresAt,
           message: `Entry #${entryNumber} is currently being used by ${lockedByName}.`,
           lockedEntries,
+          disabledRanges,
         },
         { status: 423 }
       );
@@ -169,6 +199,7 @@ export async function POST(request: NextRequest) {
       locked_by_name: lockedByName,
       expires_at: expiresAt,
       lockedEntries,
+      disabledRanges,
     });
   } catch (err) {
     console.error("POST /api/branch/entries/lock failed:", err);

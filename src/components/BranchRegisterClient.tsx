@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import type {
   BranchRegisterSnapshot,
+  DisabledRangeSummary,
   LockedEntrySummary,
 } from "@/lib/branch/register";
 import {
@@ -292,6 +293,9 @@ export default function BranchRegisterClient({
   const [lockedEntries, setLockedEntries] = useState<LockedEntrySummary[]>(
     initialSnapshot.lockedEntries ?? []
   );
+  const [disabledRanges, setDisabledRanges] = useState<DisabledRangeSummary[]>(
+    initialSnapshot.disabledRanges ?? []
+  );
   const initialSnapshotRef = useRef(initialSnapshot);
   const lockTokenRef = useRef<string>("");
   const [lockReady, setLockReady] = useState(false);
@@ -412,6 +416,29 @@ export default function BranchRegisterClient({
     () => new Set(lockedByOtherMap.keys()),
     [lockedByOtherMap]
   );
+  const disabledEntryReasonMap = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const range of disabledRanges) {
+      const detail =
+        range.reason?.trim() ||
+        `Entries ${range.start_entry}–${range.end_entry}`;
+      const start = Math.max(1, range.start_entry);
+      const end = Math.min(MAX_ENTRY_NUMBER, range.end_entry);
+      for (let n = start; n <= end; n += 1) {
+        if (!map.has(n)) {
+          map.set(n, detail);
+        }
+      }
+    }
+    return map;
+  }, [disabledRanges]);
+  const blockedEntrySet = useMemo(() => {
+    const combined = new Set(lockedByOtherSet);
+    for (const num of disabledEntryReasonMap.keys()) {
+      combined.add(num);
+    }
+    return combined;
+  }, [lockedByOtherSet, disabledEntryReasonMap]);
   const parsedEntryNumber = Number(form.entry_number);
   const isOutOfBoundsEntry =
     form.entry_number.trim() !== "" &&
@@ -423,9 +450,18 @@ export default function BranchRegisterClient({
     Number.isInteger(parsedEntryNumber) &&
     parsedEntryNumber >= 1 &&
     usedEntrySet.has(parsedEntryNumber);
+  const isDisabledByOwnerSelected =
+    !isOutOfBoundsEntry &&
+    !isDuplicateSelected &&
+    Number.isInteger(parsedEntryNumber) &&
+    parsedEntryNumber >= 1 &&
+    disabledEntryReasonMap.has(parsedEntryNumber);
+  const disabledByOwnerReason =
+    disabledEntryReasonMap.get(parsedEntryNumber) ?? null;
   const isLockedByOtherSelected =
     !isOutOfBoundsEntry &&
     !isDuplicateSelected &&
+    !isDisabledByOwnerSelected &&
     Number.isInteger(parsedEntryNumber) &&
     parsedEntryNumber >= 1 &&
     ((lockState.status === "locked_by_other" &&
@@ -438,8 +474,8 @@ export default function BranchRegisterClient({
       : (lockedByOtherMap.get(parsedEntryNumber) ?? "another user");
 
   const nextUnlockedEntryNumber = useMemo(
-    () => findNextAvailable(usedEntrySet, lockedByOtherSet),
-    [usedEntrySet, lockedByOtherSet]
+    () => findNextAvailable(usedEntrySet, blockedEntrySet),
+    [usedEntrySet, blockedEntrySet]
   );
 
   const releaseEntryLockRequest = useCallback(
@@ -484,15 +520,20 @@ export default function BranchRegisterClient({
         });
         const payload = (await res.json().catch(() => ({}))) as {
           acquired?: boolean;
+          reason?: string;
           locked_by_name?: string;
           expires_at?: string;
           lockedEntries?: LockedEntrySummary[];
+          disabledRanges?: DisabledRangeSummary[];
         };
 
         if (seq !== lockSeqRef.current) return false;
 
         if (Array.isArray(payload.lockedEntries)) {
           setLockedEntries(payload.lockedEntries);
+        }
+        if (Array.isArray(payload.disabledRanges)) {
+          setDisabledRanges(payload.disabledRanges);
         }
 
         if (res.ok && payload.acquired) {
@@ -510,6 +551,12 @@ export default function BranchRegisterClient({
             );
           }
           return true;
+        }
+
+        if (res.status === 423 && payload.reason === "disabled_by_owner") {
+          heldLockRef.current = null;
+          setLockState({ status: "idle" });
+          return false;
         }
 
         if (res.status === 423 || payload.acquired === false) {
@@ -618,6 +665,7 @@ export default function BranchRegisterClient({
       !snapshot.isBookFull &&
       !isOutOfBoundsEntry &&
       !isDuplicateSelected &&
+      !isDisabledByOwnerSelected &&
       Number.isInteger(parsedEntryNumber) &&
       parsedEntryNumber >= 1;
 
@@ -664,6 +712,7 @@ export default function BranchRegisterClient({
     parsedEntryNumber,
     isOutOfBoundsEntry,
     isDuplicateSelected,
+    isDisabledByOwnerSelected,
     acquireEntryLockRequest,
     releaseEntryLockRequest,
   ]);
@@ -677,6 +726,7 @@ export default function BranchRegisterClient({
       !lockToken ||
       isOutOfBoundsEntry ||
       isDuplicateSelected ||
+      isDisabledByOwnerSelected ||
       !Number.isInteger(parsedEntryNumber) ||
       parsedEntryNumber < 1
     ) {
@@ -721,6 +771,7 @@ export default function BranchRegisterClient({
     parsedEntryNumber,
     isOutOfBoundsEntry,
     isDuplicateSelected,
+    isDisabledByOwnerSelected,
     acquireEntryLockRequest,
   ]);
 
@@ -1070,6 +1121,13 @@ export default function BranchRegisterClient({
       return;
     }
 
+    if (isDisabledByOwnerSelected) {
+      setFormError(
+        `Entry #${entryNum} is temporarily disabled by the Owner. Switch to the next open entry or ask the Owner to enable this range for backfilling.`
+      );
+      return;
+    }
+
     if (isLockedByOtherSelected) {
       setFormError(
         `Entry #${entryNum} is currently being used by ${lockedByOtherName}. You cannot proceed while this entry is in use.`
@@ -1200,12 +1258,24 @@ export default function BranchRegisterClient({
       const payload = (await response.json().catch(() => ({}))) as {
         entry?: NotarialEntry;
         error?: string;
+        reason?: string;
         locked_by_name?: string;
         nextAvailableEntryNumber?: number;
       };
 
       if (response.status === 423) {
         heldLockRef.current = null;
+        if (payload.reason === "disabled_by_owner") {
+          setLockState({ status: "idle" });
+          if (typeof payload.nextAvailableEntryNumber === "number") {
+            setConflictNextEntry(payload.nextAvailableEntryNumber);
+          }
+          setSubmitError(
+            payload.error ??
+              `Entry #${targetEntryNumber} is temporarily disabled by the Owner.`
+          );
+          return;
+        }
         const holderName = payload.locked_by_name ?? "another user";
         setLockState({
           status: "locked_by_other",
@@ -1268,7 +1338,7 @@ export default function BranchRegisterClient({
 
       const usedAfterSave = new Set(nextUsedList);
       const isBookNowFull = findNextAvailable(usedAfterSave) === null;
-      const nextEntryNum = findNextAvailable(usedAfterSave, lockedByOtherSet);
+      const nextEntryNum = findNextAvailable(usedAfterSave, blockedEntrySet);
       const nextLatestPage = Math.max(
         snapshot.latestPageNo,
         createdEntry.page_no
@@ -1415,6 +1485,7 @@ export default function BranchRegisterClient({
           setSnapshot(nextSnap);
           setUsedEntryNumbers(nextSnap.usedEntryNumbers);
           setLockedEntries(nextSnap.lockedEntries ?? []);
+          setDisabledRanges(nextSnap.disabledRanges ?? []);
         } else {
           setSummaryScope(snapshot.scope);
         }
@@ -1444,6 +1515,7 @@ export default function BranchRegisterClient({
         setSnapshot({ ...nextSnap, entries: bookEntriesCacheRef.current });
         setUsedEntryNumbers(nextSnap.usedEntryNumbers);
         setLockedEntries(nextSnap.lockedEntries ?? []);
+        setDisabledRanges(nextSnap.disabledRanges ?? []);
       } else if (bookEntriesCacheRef.current) {
         setSnapshot((prev) => ({
           ...prev,
@@ -1850,6 +1922,7 @@ export default function BranchRegisterClient({
             usedEntryNumbersCount={usedEntryNumbers.length}
             usedEntrySet={usedEntrySet}
             lockedByOtherMap={lockedByOtherMap}
+            disabledEntryReasonMap={disabledEntryReasonMap}
             lockState={lockState}
             parsedEntryNumber={parsedEntryNumber}
             previewPageNo={previewPageNo}
@@ -1858,6 +1931,8 @@ export default function BranchRegisterClient({
             isOutOfBoundsEntry={isOutOfBoundsEntry}
             isOutOfBoundsPage={isOutOfBoundsPage}
             isDuplicateSelected={isDuplicateSelected}
+            isDisabledByOwnerSelected={isDisabledByOwnerSelected}
+            disabledByOwnerReason={disabledByOwnerReason}
             isLockedByOtherSelected={isLockedByOtherSelected}
             lockedByOtherName={lockedByOtherName}
             nextUnlockedEntryNumber={nextUnlockedEntryNumber}

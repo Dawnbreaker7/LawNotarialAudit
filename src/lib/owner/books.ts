@@ -1,11 +1,16 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getBranchDisplayName } from "@/lib/auth/session";
-import type { NotarialBook, OperatingBranchCode } from "@/types/database";
+import type {
+  BookDisabledRange,
+  NotarialBook,
+  OperatingBranchCode,
+} from "@/types/database";
 
 export interface OwnerBookRow extends NotarialBook {
   branch_code: OperatingBranchCode;
   branch_name: string;
   entry_count: number;
+  disabled_ranges: BookDisabledRange[];
 }
 
 export interface OwnerBranchSummary {
@@ -20,7 +25,7 @@ export async function fetchOwnerBooksSnapshot(): Promise<{
 }> {
   const supabase = createAdminClient();
 
-  const [branchesRes, booksRes, entriesRes] = await Promise.all([
+  const [branchesRes, booksRes, entriesRes, rangesRes] = await Promise.all([
     supabase
       .from("branches")
       .select("id, branch_code, branch_name")
@@ -34,11 +39,23 @@ export async function fetchOwnerBooksSnapshot(): Promise<{
       .order("series_year", { ascending: false })
       .order("book_no", { ascending: false }),
     supabase.from("notarial_entries").select("book_id"),
+    supabase
+      .from("book_disabled_ranges")
+      .select(
+        "id, book_id, start_entry, end_entry, reason, is_disabled, created_at, updated_at"
+      )
+      .order("start_entry", { ascending: true }),
   ]);
 
   if (branchesRes.error) throw new Error(branchesRes.error.message);
   if (booksRes.error) throw new Error(booksRes.error.message);
   if (entriesRes.error) throw new Error(entriesRes.error.message);
+  if (rangesRes.error) {
+    console.warn(
+      "Non-fatal warning loading book_disabled_ranges:",
+      rangesRes.error.message
+    );
+  }
 
   const branches: OwnerBranchSummary[] = (branchesRes.data ?? [])
     .filter(
@@ -58,6 +75,14 @@ export async function fetchOwnerBooksSnapshot(): Promise<{
     entryCounts.set(e.book_id, (entryCounts.get(e.book_id) ?? 0) + 1);
   }
 
+  const rangesByBook = new Map<string, BookDisabledRange[]>();
+  const rangeRows = rangesRes.error ? [] : (rangesRes.data ?? []);
+  for (const rng of rangeRows) {
+    const existing = rangesByBook.get(rng.book_id) ?? [];
+    existing.push(rng as BookDisabledRange);
+    rangesByBook.set(rng.book_id, existing);
+  }
+
   const books: OwnerBookRow[] = [];
   for (const bk of booksRes.data ?? []) {
     const branch = branchMap.get(bk.branch_id);
@@ -67,6 +92,7 @@ export async function fetchOwnerBooksSnapshot(): Promise<{
       branch_code: branch.branch_code,
       branch_name: branch.branch_name,
       entry_count: entryCounts.get(bk.id) ?? 0,
+      disabled_ranges: rangesByBook.get(bk.id) ?? [],
     });
   }
 

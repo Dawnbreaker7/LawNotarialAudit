@@ -39,8 +39,12 @@ export type AuditAction =
   | "DEVICE_REVOKED"
   | "BOOK_CREATED"
   | "BOOK_UPDATED"
+  | "BOOK_RANGE_DISABLED"
+  | "BOOK_RANGE_ENABLED"
+  | "BOOK_RANGE_DELETED"
   | "BRANCH_UPDATED"
   | "STAFF_ACCOUNT_CREATED"
+  | "STAFF_ACCOUNT_UPDATED"
   | "STAFF_ACCESS_REVOKED"
   | "STAFF_ACCESS_RESTORED"
   | "STAFF_PASSWORD_RESET"
@@ -158,6 +162,17 @@ export interface EntryNumberLock {
   lock_session_token: string;
   locked_at: string;
   expires_at: string;
+}
+
+export interface BookDisabledRange {
+  id: string;
+  book_id: string;
+  start_entry: number;
+  end_entry: number;
+  reason: string | null;
+  is_disabled: boolean;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface AuditLog {
@@ -296,6 +311,15 @@ export interface Database {
           "locked_by_user_id" | "locked_at"
         >;
         Update: TableUpdate<EntryNumberLock>;
+        Relationships: [];
+      };
+      book_disabled_ranges: {
+        Row: TableRow<BookDisabledRange>;
+        Insert: TableInsert<
+          BookDisabledRange,
+          "id" | "reason" | "is_disabled" | "created_at" | "updated_at"
+        >;
+        Update: TableUpdate<BookDisabledRange>;
         Relationships: [];
       };
     };

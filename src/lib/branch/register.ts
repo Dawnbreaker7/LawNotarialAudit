@@ -48,6 +48,13 @@ export interface LockOwnershipContext {
   branchUserId?: string | null;
 }
 
+export interface DisabledRangeSummary {
+  id: string;
+  start_entry: number;
+  end_entry: number;
+  reason: string | null;
+}
+
 export interface BranchRegisterSnapshot {
   branch: {
     id: string;
@@ -64,6 +71,7 @@ export interface BranchRegisterSnapshot {
   entries: NotarialEntry[];
   usedEntryNumbers: number[];
   lockedEntries: LockedEntrySummary[];
+  disabledRanges: DisabledRangeSummary[];
   availablePageNumbers: number[];
   counts: BranchEntryCounts;
   nextAvailableEntryNumber: number | null;
@@ -230,6 +238,77 @@ export async function fetchActiveEntryLocksForBook(
   }
 }
 
+export function findDisabledRangeForEntry(
+  entryNumber: number,
+  disabledRanges: DisabledRangeSummary[]
+): DisabledRangeSummary | null {
+  for (const range of disabledRanges) {
+    if (
+      entryNumber >= range.start_entry &&
+      entryNumber <= range.end_entry
+    ) {
+      return range;
+    }
+  }
+  return null;
+}
+
+export function expandDisabledRanges(
+  disabledRanges: DisabledRangeSummary[]
+): number[] {
+  const blocked: number[] = [];
+  for (const range of disabledRanges) {
+    const start = Math.max(1, range.start_entry);
+    const end = Math.min(MAX_ENTRY_NUMBER, range.end_entry);
+    for (let n = start; n <= end; n += 1) {
+      blocked.push(n);
+    }
+  }
+  return blocked;
+}
+
+export function formatDisabledRangeErrorMessage(
+  entryNumber: number,
+  range: Pick<DisabledRangeSummary, "start_entry" | "end_entry" | "reason">
+): string {
+  const detail =
+    range.reason?.trim() ||
+    `Entries ${range.start_entry}–${range.end_entry}`;
+  return `Entry #${entryNumber} is temporarily disabled by the Owner (${detail}).`;
+}
+
+/**
+ * Fetches active disabled ranges for a book.
+ * Non-fatal: returns [] on any database or network error.
+ */
+export async function fetchDisabledRangesForBook(
+  bookId: string,
+  supabaseClient?: ReturnType<typeof createAdminClient>
+): Promise<DisabledRangeSummary[]> {
+  try {
+    const supabase = supabaseClient ?? createAdminClient();
+    const { data, error } = await supabase
+      .from("book_disabled_ranges")
+      .select("id, start_entry, end_entry, reason")
+      .eq("book_id", bookId)
+      .eq("is_disabled", true)
+      .order("start_entry", { ascending: true });
+
+    if (error) {
+      console.warn(
+        "Non-fatal warning loading book_disabled_ranges:",
+        error.message
+      );
+      return [];
+    }
+
+    return (data ?? []) as DisabledRangeSummary[];
+  } catch (err) {
+    console.warn("Non-fatal warning loading book_disabled_ranges:", err);
+    return [];
+  }
+}
+
 export async function getUsedEntryNumbersForBook(
   branchId: string,
   bookId: string,
@@ -237,13 +316,14 @@ export async function getUsedEntryNumbersForBook(
   branchUserId?: string | null
 ): Promise<{
   usedEntryNumbers: number[];
+  disabledRanges: DisabledRangeSummary[];
   nextAvailableEntryNumber: number | null;
   isBookFull: boolean;
 }> {
   const supabase = createAdminClient();
   const nowIso = new Date().toISOString();
 
-  const [entriesRes, locksRes] = await Promise.all([
+  const [entriesRes, locksRes, disabledRanges] = await Promise.all([
     supabase
       .from("notarial_entries")
       .select("entry_number")
@@ -255,6 +335,7 @@ export async function getUsedEntryNumbersForBook(
       .select("entry_number, locked_by_user_id, lock_session_token")
       .eq("book_id", bookId)
       .gt("expires_at", nowIso),
+    fetchDisabledRangesForBook(bookId, supabase),
   ]);
 
   if (entriesRes.error) {
@@ -277,15 +358,17 @@ export async function getUsedEntryNumbersForBook(
   const blockedByOthers = (locksRes.error ? [] : (locksRes.data ?? []))
     .filter((lock) => !isOwnEntryLock(lock, lockContext))
     .map((lock) => lock.entry_number);
+  const blockedByRanges = expandDisabledRanges(disabledRanges);
 
   const isBookFull = computeNextAvailableEntryNumber(usedEntryNumbers) === null;
   const nextAvailableEntryNumber = computeNextAvailableEntryNumber(
     usedEntryNumbers,
-    blockedByOthers
+    [...blockedByOthers, ...blockedByRanges]
   );
 
   return {
     usedEntryNumbers,
+    disabledRanges,
     nextAvailableEntryNumber,
     isBookFull,
   };
@@ -298,7 +381,8 @@ function summarizeIndexRows(
     review_status: string | null;
   }>,
   activeLocks: ActiveEntryLockRow[] = [],
-  lockContext: LockOwnershipContext = {}
+  lockContext: LockOwnershipContext = {},
+  disabledRanges: DisabledRangeSummary[] = []
 ) {
   const usedEntryNumbers: number[] = [];
   const pageSet = new Set<number>();
@@ -329,11 +413,12 @@ function summarizeIndexRows(
   const blockedByOthers = lockedEntries
     .filter((lock) => !lock.is_own_lock)
     .map((lock) => lock.entry_number);
+  const blockedByRanges = expandDisabledRanges(disabledRanges);
 
   const isBookFull = computeNextAvailableEntryNumber(usedEntryNumbers) === null;
   const nextAvailableEntryNumber = computeNextAvailableEntryNumber(
     usedEntryNumbers,
-    blockedByOthers
+    [...blockedByOthers, ...blockedByRanges]
   );
 
   const latestPageNo =
@@ -346,6 +431,7 @@ function summarizeIndexRows(
   return {
     usedEntryNumbers,
     lockedEntries,
+    disabledRanges,
     availablePageNumbers,
     counts,
     nextAvailableEntryNumber,
@@ -388,6 +474,7 @@ export async function fetchBranchRegisterSnapshot(
       entries: [],
       usedEntryNumbers: [],
       lockedEntries: [],
+      disabledRanges: [],
       availablePageNumbers: [],
       counts: { total: 0, approved: 0, for_review: 0, flagged: 0 },
       nextAvailableEntryNumber: 1,
@@ -415,6 +502,8 @@ export async function fetchBranchRegisterSnapshot(
     .eq("book_id", book.id)
     .gt("expires_at", nowIso);
 
+  const disabledRangesPromise = fetchDisabledRangesForBook(book.id, supabase);
+
   let rawEntriesData: Record<string, unknown>[] = [];
   let indexRowsData: Array<{
     entry_number: number;
@@ -422,14 +511,16 @@ export async function fetchBranchRegisterSnapshot(
     review_status: string | null;
   }> = [];
   let lockRowsData: ActiveEntryLockRow[] = [];
+  let disabledRangesData: DisabledRangeSummary[] = [];
   let loadedPageNo: number | null = null;
   let hasAttachmentsField = true;
 
   if (scope === "book") {
     hasAttachmentsField = false;
-    const [indexRes, locksRes, bookEntriesRes] = await Promise.all([
+    const [indexRes, locksRes, disabledRes, bookEntriesRes] = await Promise.all([
       indexPromise,
       locksPromise,
+      disabledRangesPromise,
       supabase
         .from("notarial_entries")
         .select(TABLE_ENTRY_SELECT)
@@ -448,6 +539,7 @@ export async function fetchBranchRegisterSnapshot(
     } else {
       lockRowsData = locksRes.data ?? [];
     }
+    disabledRangesData = disabledRes;
     indexRowsData = indexRes.data ?? [];
     rawEntriesData = (bookEntriesRes.data ?? []) as Record<string, unknown>[];
   } else if (
@@ -456,9 +548,10 @@ export async function fetchBranchRegisterSnapshot(
     options.page >= MIN_PAGE_NO
   ) {
     loadedPageNo = Math.min(MAX_PAGE_NO, Math.max(MIN_PAGE_NO, options.page));
-    const [indexRes, locksRes, pageEntriesRes] = await Promise.all([
+    const [indexRes, locksRes, disabledRes, pageEntriesRes] = await Promise.all([
       indexPromise,
       locksPromise,
+      disabledRangesPromise,
       supabase
         .from("notarial_entries")
         .select(FULL_ENTRY_SELECT)
@@ -478,10 +571,15 @@ export async function fetchBranchRegisterSnapshot(
     } else {
       lockRowsData = locksRes.data ?? [];
     }
+    disabledRangesData = disabledRes;
     indexRowsData = indexRes.data ?? [];
     rawEntriesData = (pageEntriesRes.data ?? []) as Record<string, unknown>[];
   } else {
-    const [indexRes, locksRes] = await Promise.all([indexPromise, locksPromise]);
+    const [indexRes, locksRes, disabledRes] = await Promise.all([
+      indexPromise,
+      locksPromise,
+      disabledRangesPromise,
+    ]);
     if (indexRes.error) throw new Error(indexRes.error.message);
     if (locksRes.error) {
       console.warn(
@@ -491,11 +589,13 @@ export async function fetchBranchRegisterSnapshot(
     } else {
       lockRowsData = locksRes.data ?? [];
     }
+    disabledRangesData = disabledRes;
     indexRowsData = indexRes.data ?? [];
     const summary = summarizeIndexRows(
       indexRowsData,
       lockRowsData,
-      lockContext
+      lockContext,
+      disabledRangesData
     );
     loadedPageNo = summary.latestPageNo;
 
@@ -516,7 +616,8 @@ export async function fetchBranchRegisterSnapshot(
   const summary = summarizeIndexRows(
     indexRowsData,
     lockRowsData,
-    lockContext
+    lockContext,
+    disabledRangesData
   );
   const entries = rawEntriesData.map((row) =>
     normalizeBranchEntry(
@@ -541,6 +642,7 @@ export async function fetchBranchRegisterSnapshot(
     entries,
     usedEntryNumbers: summary.usedEntryNumbers,
     lockedEntries: summary.lockedEntries,
+    disabledRanges: summary.disabledRanges,
     availablePageNumbers: summary.availablePageNumbers,
     counts: summary.counts,
     nextAvailableEntryNumber: summary.nextAvailableEntryNumber,

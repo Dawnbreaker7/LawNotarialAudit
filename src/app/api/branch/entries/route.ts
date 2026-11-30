@@ -7,6 +7,8 @@ import {
   getValidSession,
 } from "@/lib/auth/session";
 import {
+  findDisabledRangeForEntry,
+  formatDisabledRangeErrorMessage,
   getActiveBranchBook,
   getPageForEntry,
   getUsedEntryNumbersForBook,
@@ -159,11 +161,12 @@ export async function POST(request: NextRequest) {
           ? body.lockToken.trim()
           : valid.session.id;
 
-    const { usedEntryNumbers, nextAvailableEntryNumber } =
+    const { usedEntryNumbers, disabledRanges, nextAvailableEntryNumber } =
       await getUsedEntryNumbersForBook(
         valid.branch.id,
         activeBook.id,
-        lockToken
+        lockToken,
+        valid.branch_user_id ?? null
       );
     const usedSet = new Set(usedEntryNumbers);
 
@@ -206,6 +209,18 @@ export async function POST(request: NextRequest) {
           nextAvailableEntryNumber,
         },
         { status: 409 }
+      );
+    }
+
+    const disabledMatch = findDisabledRangeForEntry(entryNumber, disabledRanges);
+    if (disabledMatch) {
+      return NextResponse.json(
+        {
+          error: formatDisabledRangeErrorMessage(entryNumber, disabledMatch),
+          reason: "disabled_by_owner",
+          nextAvailableEntryNumber,
+        },
+        { status: 423 }
       );
     }
 
