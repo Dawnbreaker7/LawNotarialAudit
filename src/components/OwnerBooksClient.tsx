@@ -24,11 +24,7 @@ import {
   isCacheStale,
   setCached,
 } from "@/lib/client/tabCache";
-import type {
-  OwnerBookPageReservation,
-  OwnerBookRow,
-  OwnerBranchSummary,
-} from "@/lib/owner/books";
+import type { OwnerBookRow, OwnerBranchSummary } from "@/lib/owner/books";
 import type { BookDisabledRange } from "@/types/database";
 
 interface BooksApiPayload {
@@ -323,41 +319,6 @@ export default function OwnerBooksClient({
     }
   }
 
-  async function handleReleaseEmptyPage(
-    book: OwnerBookRow,
-    reservation: OwnerBookPageReservation
-  ) {
-    setBusy(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      const res = await fetch("/api/branch/pages/claim", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          bookId: book.id,
-          pageNo: reservation.page_no,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        released?: boolean;
-        error?: string;
-      };
-      if (!res.ok || !data.released) {
-        setErrorMsg(data.error ?? "Failed to release empty page.");
-        return;
-      }
-      await refreshBooks();
-      setSuccessMsg(
-        `Released empty Page ${reservation.page_no} on Book ${book.book_no} (was reserved by ${reservation.branch_name}).`
-      );
-    } catch {
-      setErrorMsg("Network error while releasing reserved page.");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   function getRangeDraft(bookId: string): RangeDraftState {
     return rangeForms[bookId] ?? EMPTY_RANGE_DRAFT;
   }
@@ -614,13 +575,6 @@ export default function OwnerBooksClient({
               books.map((book) => {
                 const rangeDraft = getRangeDraft(book.id);
                 const disabledRanges = book.disabled_ranges ?? [];
-                const pageReservations = book.page_reservations ?? [];
-                const gensanReservedPages = pageReservations.filter(
-                  (r) => r.branch_code === "GENSAN"
-                ).length;
-                const malungonReservedPages = pageReservations.filter(
-                  (r) => r.branch_code === "MALUNGON"
-                ).length;
                 const canDeleteBook = !book.is_active && book.entry_count === 0;
 
                 return (
@@ -745,86 +699,6 @@ export default function OwnerBooksClient({
                             </button>
                           ))}
                       </div>
-                    </div>
-
-                    {/* Reserved Pages by Branch Summary */}
-                    <div className="rounded-xl border border-[#DFD7C8] bg-white p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h3 className="text-sm font-semibold text-[#1B2A4A]">
-                            Reserved Pages by Branch
-                          </h3>
-                          <p className="text-xs text-slate-600">
-                            Each physical 5-entry page is reserved exclusively for
-                            one office. Empty claimed pages can be released back
-                            to the shared pool.
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
-                          <span className="rounded-full border border-[#1B2A4A]/20 bg-[#1B2A4A]/5 px-2.5 py-0.5 font-semibold text-[#1B2A4A]">
-                            GenSan: {gensanReservedPages} pages
-                          </span>
-                          <span className="rounded-full border border-emerald-300/80 bg-emerald-50 px-2.5 py-0.5 font-semibold text-emerald-800">
-                            Malungon: {malungonReservedPages} pages
-                          </span>
-                        </div>
-                      </div>
-
-                      {pageReservations.length === 0 ? (
-                        <p className="mt-2.5 text-xs text-slate-500">
-                          No pages claimed yet on Book {book.book_no}.
-                        </p>
-                      ) : (
-                        <div className="mt-3 flex flex-wrap gap-2">
-                          {pageReservations.map((resv) => {
-                            const startEntry = (resv.page_no - 2) * 5 + 1;
-                            const endEntry = Math.min(525, startEntry + 4);
-                            const isEmpty = resv.entry_count === 0;
-                            const isGensan = resv.branch_code === "GENSAN";
-
-                            return (
-                              <div
-                                key={resv.id}
-                                className={`flex flex-wrap items-center gap-2 rounded-lg border px-3 py-1.5 text-xs ${
-                                  isGensan
-                                    ? "border-[#1B2A4A]/20 bg-[#FAF7F1]"
-                                    : "border-emerald-300/80 bg-emerald-50/50"
-                                }`}
-                              >
-                                <span className="font-mono font-bold tabular-nums text-[#1B2A4A]">
-                                  Page {resv.page_no} (#{startEntry}&ndash;#
-                                  {endEntry})
-                                </span>
-                                <span
-                                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                                    isGensan
-                                      ? "bg-[#1B2A4A] text-white"
-                                      : "bg-emerald-700 text-white"
-                                  }`}
-                                >
-                                  {isGensan ? "GenSan" : "Malungon"}
-                                </span>
-                                <span className="font-mono text-[11px] tabular-nums text-slate-600">
-                                  {resv.entry_count}/5 saved
-                                </span>
-                                {isEmpty && (
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() =>
-                                      void handleReleaseEmptyPage(book, resv)
-                                    }
-                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-amber-300 bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-semibold text-[#78350F] transition hover:bg-amber-100 disabled:opacity-50"
-                                  >
-                                    <Unlock className="h-3 w-3" />
-                                    Release Empty Page
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
                     </div>
 
                     {/* Book Section & Lapse Range Controls */}

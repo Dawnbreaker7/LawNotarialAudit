@@ -40,8 +40,6 @@ export type AuditAction =
   | "BOOK_CREATED"
   | "BOOK_UPDATED"
   | "BOOK_DELETED"
-  | "BOOK_PAGE_CLAIMED"
-  | "BOOK_PAGE_RELEASED"
   | "BOOK_RANGE_DISABLED"
   | "BOOK_RANGE_ENABLED"
   | "BOOK_RANGE_DELETED"
@@ -176,16 +174,6 @@ export interface BookDisabledRange {
   is_disabled: boolean;
   created_at: string;
   updated_at: string;
-}
-
-export interface BookPageReservation {
-  id: string;
-  book_id: string;
-  page_no: number;
-  branch_id: string;
-  claimed_by_user_id: string | null;
-  claimed_by_name: string | null;
-  claimed_at: string;
 }
 
 export interface AuditLog {
@@ -335,34 +323,9 @@ export interface Database {
         Update: TableUpdate<BookDisabledRange>;
         Relationships: [];
       };
-      book_page_reservations: {
-        Row: TableRow<BookPageReservation>;
-        Insert: TableInsert<
-          BookPageReservation,
-          "id" | "claimed_by_user_id" | "claimed_by_name" | "claimed_at"
-        >;
-        Update: TableUpdate<BookPageReservation>;
-        Relationships: [];
-      };
     };
     Views: Record<string, never>;
     Functions: {
-      claim_book_page: {
-        Args: {
-          p_book_id: string;
-          p_page_no: number;
-          p_branch_id: string;
-          p_user_id: string | null;
-          p_user_name: string;
-        };
-        Returns: {
-          claimed: boolean;
-          reason?: string | null;
-          message?: string | null;
-          owner_branch_id?: string | null;
-          owner_branch_name?: string | null;
-        };
-      };
       acquire_entry_lock: {
         Args: {
           p_book_id: string;

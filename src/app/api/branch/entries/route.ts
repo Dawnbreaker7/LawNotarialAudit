@@ -162,17 +162,12 @@ export async function POST(request: NextRequest) {
           ? body.lockToken.trim()
           : valid.session.id;
 
-    const {
-      usedEntryNumbers,
-      disabledRanges,
-      pageReservations,
-      nextAvailableEntryNumber,
-    } = await getUsedEntryNumbersForBook(
-      activeBook.id,
-      lockToken,
-      valid.branch_user_id ?? null,
-      valid.branch.id
-    );
+    const { usedEntryNumbers, disabledRanges, nextAvailableEntryNumber } =
+      await getUsedEntryNumbersForBook(
+        activeBook.id,
+        lockToken,
+        valid.branch_user_id ?? null
+      );
     const usedSet = new Set(usedEntryNumbers);
 
     let entryNumber: number;
@@ -223,36 +218,6 @@ export async function POST(request: NextRequest) {
         {
           error: formatDisabledRangeErrorMessage(entryNumber, disabledMatch),
           reason: "disabled_by_owner",
-          nextAvailableEntryNumber,
-        },
-        { status: 423 }
-      );
-    }
-
-    const reservedPageNo = getPageForEntry(entryNumber);
-    const pageReservation = pageReservations.find(
-      (resv) => resv.page_no === reservedPageNo
-    );
-    if (!pageReservation) {
-      return NextResponse.json(
-        {
-          error: `Page ${reservedPageNo} must be confirmed and reserved for ${branchDisplayName} before saving Entry #${entryNumber}.`,
-          reason: "page_confirmation_required",
-          pageNo: reservedPageNo,
-          pageReservations,
-          nextAvailableEntryNumber,
-        },
-        { status: 423 }
-      );
-    }
-    if (!pageReservation.is_own_branch) {
-      return NextResponse.json(
-        {
-          error: `Cannot save: Page ${reservedPageNo} is reserved exclusively for ${pageReservation.branch_name}.`,
-          reason: "page_reserved_by_other_branch",
-          pageNo: reservedPageNo,
-          owner_branch_name: pageReservation.branch_name,
-          pageReservations,
           nextAvailableEntryNumber,
         },
         { status: 423 }
@@ -543,8 +508,7 @@ export async function POST(request: NextRequest) {
         const latest = await getUsedEntryNumbersForBook(
           activeBook.id,
           lockToken,
-          valid.branch_user_id ?? null,
-          valid.branch.id
+          valid.branch_user_id ?? null
         );
         return NextResponse.json(
           {

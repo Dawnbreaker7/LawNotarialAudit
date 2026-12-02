@@ -59,7 +59,9 @@ export default function OwnerPrintClient({
 
     const bookEntries = entries
       .filter((e) => e.book_id === activeBook.id)
-      .sort((a, b) => a.entry_number - b.entry_number);
+      .sort(
+        (a, b) => a.page_no - b.page_no || a.entry_number - b.entry_number
+      );
 
     const byPage = new Map<number, AuditEntryItem[]>();
     for (const entry of bookEntries) {

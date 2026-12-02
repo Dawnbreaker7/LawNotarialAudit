@@ -329,10 +329,6 @@ export async function DELETE(request: NextRequest) {
         .delete()
         .eq("book_id", existing.id),
       supabase
-        .from("book_page_reservations")
-        .delete()
-        .eq("book_id", existing.id),
-      supabase
         .from("book_disabled_ranges")
         .delete()
         .eq("book_id", existing.id),

@@ -28,12 +28,10 @@ import {
   Printer,
   Search,
   ShieldAlert,
-  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
 import type {
-  BookPageReservationSummary,
   BranchRegisterEntry,
   BranchRegisterSnapshot,
   DisabledRangeSummary,
@@ -153,44 +151,8 @@ function createBlankForm(nextEntryNumber: number | null): EntryFormState {
 
 function findNextAvailable(
   usedSet: Set<number>,
-  blockedSet?: Set<number>,
-  pageReservations?: BookPageReservationSummary[]
+  blockedSet?: Set<number>
 ): number | null {
-  if (pageReservations && pageReservations.length > 0) {
-    const ownPages = new Set<number>();
-    const otherPages = new Set<number>();
-    for (const resv of pageReservations) {
-      if (resv.is_own_branch) {
-        ownPages.add(resv.page_no);
-      } else {
-        otherPages.add(resv.page_no);
-      }
-    }
-
-    if (ownPages.size > 0) {
-      for (let candidate = 1; candidate <= MAX_ENTRY_NUMBER; candidate += 1) {
-        if (
-          ownPages.has(getPageForEntry(candidate)) &&
-          !usedSet.has(candidate) &&
-          !blockedSet?.has(candidate)
-        ) {
-          return candidate;
-        }
-      }
-    }
-
-    for (let candidate = 1; candidate <= MAX_ENTRY_NUMBER; candidate += 1) {
-      if (
-        !otherPages.has(getPageForEntry(candidate)) &&
-        !usedSet.has(candidate) &&
-        !blockedSet?.has(candidate)
-      ) {
-        return candidate;
-      }
-    }
-    return null;
-  }
-
   for (let candidate = 1; candidate <= MAX_ENTRY_NUMBER; candidate += 1) {
     if (!usedSet.has(candidate) && !blockedSet?.has(candidate)) {
       return candidate;
@@ -363,19 +325,6 @@ export default function BranchRegisterClient({
   const [disabledRanges, setDisabledRanges] = useState<DisabledRangeSummary[]>(
     initialSnapshot.disabledRanges ?? []
   );
-  const [pageReservations, setPageReservations] = useState<
-    BookPageReservationSummary[]
-  >(initialSnapshot.pageReservations ?? []);
-  const [pendingPageConfirm, setPendingPageConfirm] = useState<{
-    pageNo: number;
-    startEntry: number;
-    endEntry: number;
-    targetEntryNumber: number;
-  } | null>(null);
-  const [claimingPage, setClaimingPage] = useState(false);
-  const [releasingPage, setReleasingPage] = useState(false);
-  const [pageClaimError, setPageClaimError] = useState<string | null>(null);
-  const dismissedUnclaimedPagesRef = useRef<Set<number>>(new Set());
   const initialSnapshotRef = useRef(initialSnapshot);
   const lockTokenRef = useRef<string>("");
   const [lockReady, setLockReady] = useState(false);
@@ -458,17 +407,13 @@ export default function BranchRegisterClient({
 
   // Lock background scroll & enable Escape key dismissal when any modal is open.
   useEffect(() => {
-    if (!showConfirmModal && !selectedEntry && !pendingPageConfirm) return;
+    if (!showConfirmModal && !selectedEntry) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        if (pendingPageConfirm && !claimingPage) {
-          dismissedUnclaimedPagesRef.current.add(pendingPageConfirm.pageNo);
-          setPendingPageConfirm(null);
-          setPageClaimError(null);
-        } else if (selectedEntry) {
+        if (selectedEntry) {
           setSelectedEntry(null);
         } else if (showConfirmModal && !submitting) {
           setShowConfirmModal(false);
@@ -480,30 +425,13 @@ export default function BranchRegisterClient({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [
-    showConfirmModal,
-    selectedEntry,
-    submitting,
-    pendingPageConfirm,
-    claimingPage,
-  ]);
+  }, [showConfirmModal, selectedEntry, submitting]);
 
   const branchDisplay = snapshot.branch.display_name;
-  const oppositeBranchName =
-    snapshot.branch.branch_code === "MALUNGON"
-      ? "GenSan Branch"
-      : "Malungon Branch";
   const usedEntrySet = useMemo(
     () => new Set(usedEntryNumbers),
     [usedEntryNumbers]
   );
-  const reservationByPageMap = useMemo(() => {
-    const map = new Map<number, BookPageReservationSummary>();
-    for (const item of pageReservations) {
-      map.set(item.page_no, item);
-    }
-    return map;
-  }, [pageReservations]);
   const lockedByOtherMap = useMemo(() => {
     const map = new Map<number, string>();
     for (const item of lockedEntries) {
@@ -559,43 +487,10 @@ export default function BranchRegisterClient({
     disabledEntryReasonMap.has(parsedEntryNumber);
   const disabledByOwnerReason =
     disabledEntryReasonMap.get(parsedEntryNumber) ?? null;
-  const selectedPhysicalPageNo =
-    !isOutOfBoundsEntry &&
-    Number.isInteger(parsedEntryNumber) &&
-    parsedEntryNumber >= 1
-      ? getPageForEntry(parsedEntryNumber)
-      : null;
-  const selectedPageReservation =
-    selectedPhysicalPageNo !== null
-      ? (reservationByPageMap.get(selectedPhysicalPageNo) ?? null)
-      : null;
-  const isPageReservedByOther = Boolean(
-    selectedPageReservation && !selectedPageReservation.is_own_branch
-  );
-  const isPageUnclaimed =
-    selectedPhysicalPageNo !== null &&
-    !isDuplicateSelected &&
-    !isDisabledByOwnerSelected &&
-    !selectedPageReservation;
-  const canReleaseCurrentPage = useMemo(() => {
-    if (
-      selectedPhysicalPageNo === null ||
-      !selectedPageReservation?.is_own_branch
-    ) {
-      return false;
-    }
-    const start = (selectedPhysicalPageNo - MIN_PAGE_NO) * 5 + 1;
-    const end = Math.min(MAX_ENTRY_NUMBER, start + 4);
-    for (let n = start; n <= end; n += 1) {
-      if (usedEntrySet.has(n)) return false;
-    }
-    return true;
-  }, [selectedPhysicalPageNo, selectedPageReservation, usedEntrySet]);
   const isLockedByOtherSelected =
     !isOutOfBoundsEntry &&
     !isDuplicateSelected &&
     !isDisabledByOwnerSelected &&
-    !isPageReservedByOther &&
     Number.isInteger(parsedEntryNumber) &&
     parsedEntryNumber >= 1 &&
     ((lockState.status === "locked_by_other" &&
@@ -608,29 +503,8 @@ export default function BranchRegisterClient({
       : (lockedByOtherMap.get(parsedEntryNumber) ?? "another user");
 
   const nextUnlockedEntryNumber = useMemo(
-    () => findNextAvailable(usedEntrySet, blockedEntrySet, pageReservations),
-    [usedEntrySet, blockedEntrySet, pageReservations]
-  );
-
-  const openPageConfirmationModal = useCallback(
-    (pageNo: number, targetEntryNumber?: number) => {
-      const startEntry = (pageNo - MIN_PAGE_NO) * 5 + 1;
-      const endEntry = Math.min(MAX_ENTRY_NUMBER, startEntry + 4);
-      const resolvedEntry =
-        targetEntryNumber &&
-        targetEntryNumber >= startEntry &&
-        targetEntryNumber <= endEntry
-          ? targetEntryNumber
-          : startEntry;
-      setPageClaimError(null);
-      setPendingPageConfirm({
-        pageNo,
-        startEntry,
-        endEntry,
-        targetEntryNumber: resolvedEntry,
-      });
-    },
-    []
+    () => findNextAvailable(usedEntrySet, blockedEntrySet),
+    [usedEntrySet, blockedEntrySet]
   );
 
   const releaseEntryLockRequest = useCallback(
@@ -676,12 +550,10 @@ export default function BranchRegisterClient({
         const payload = (await res.json().catch(() => ({}))) as {
           acquired?: boolean;
           reason?: string;
-          pageNo?: number;
           locked_by_name?: string;
           expires_at?: string;
           lockedEntries?: LockedEntrySummary[];
           disabledRanges?: DisabledRangeSummary[];
-          pageReservations?: BookPageReservationSummary[];
         };
 
         if (seq !== lockSeqRef.current) return false;
@@ -691,9 +563,6 @@ export default function BranchRegisterClient({
         }
         if (Array.isArray(payload.disabledRanges)) {
           setDisabledRanges(payload.disabledRanges);
-        }
-        if (Array.isArray(payload.pageReservations)) {
-          setPageReservations(payload.pageReservations);
         }
 
         if (res.ok && payload.acquired) {
@@ -721,22 +590,6 @@ export default function BranchRegisterClient({
               ? prev
               : [...prev, entryNumber].sort((a, b) => a - b)
           );
-          return false;
-        }
-
-        if (payload.reason === "page_confirmation_required") {
-          heldLockRef.current = null;
-          setLockState({ status: "idle" });
-          const targetPage = payload.pageNo ?? getPageForEntry(entryNumber);
-          if (!dismissedUnclaimedPagesRef.current.has(targetPage)) {
-            openPageConfirmationModal(targetPage, entryNumber);
-          }
-          return false;
-        }
-
-        if (payload.reason === "page_reserved_by_other_branch") {
-          heldLockRef.current = null;
-          setLockState({ status: "idle" });
           return false;
         }
 
@@ -853,7 +706,6 @@ export default function BranchRegisterClient({
       !isOutOfBoundsEntry &&
       !isDuplicateSelected &&
       !isDisabledByOwnerSelected &&
-      !isPageReservedByOther &&
       Number.isInteger(parsedEntryNumber) &&
       parsedEntryNumber >= 1;
 
@@ -901,7 +753,6 @@ export default function BranchRegisterClient({
     isOutOfBoundsEntry,
     isDuplicateSelected,
     isDisabledByOwnerSelected,
-    isPageReservedByOther,
     acquireEntryLockRequest,
     releaseEntryLockRequest,
   ]);
@@ -993,130 +844,6 @@ export default function BranchRegisterClient({
     };
   }, []);
 
-  function handleEntryNumberSelected(entryNo: number) {
-    const targetPage = getPageForEntry(entryNo);
-    setFormError(null);
-    setSubmitError(null);
-    setForm((prev) => ({
-      ...prev,
-      entry_number: String(entryNo),
-      page_no: String(targetPage),
-    }));
-    const resv = reservationByPageMap.get(targetPage);
-    if (!resv && !usedEntrySet.has(entryNo) && !disabledEntryReasonMap.has(entryNo)) {
-      dismissedUnclaimedPagesRef.current.delete(targetPage);
-      openPageConfirmationModal(targetPage, entryNo);
-    }
-  }
-
-  async function handleConfirmPageReservation() {
-    if (!pendingPageConfirm || !snapshot.book) return;
-    const { pageNo, targetEntryNumber } = pendingPageConfirm;
-    setClaimingPage(true);
-    setPageClaimError(null);
-
-    try {
-      const res = await fetch("/api/branch/pages/claim", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          bookId: snapshot.book.id,
-          pageNo,
-        }),
-      });
-      const payload = (await res.json().catch(() => ({}))) as {
-        claimed?: boolean;
-        error?: string;
-        pageReservations?: BookPageReservationSummary[];
-      };
-
-      if (Array.isArray(payload.pageReservations)) {
-        setPageReservations(payload.pageReservations);
-      }
-
-      if (!res.ok || !payload.claimed) {
-        setPageClaimError(
-          payload.error ?? `Unable to reserve Page ${pageNo}.`
-        );
-        return;
-      }
-
-      dismissedUnclaimedPagesRef.current.delete(pageNo);
-      setPendingPageConfirm(null);
-      setPageClaimError(null);
-
-      const lockToken = lockTokenRef.current || getOrCreateTabLockToken();
-      lockTokenRef.current = lockToken;
-      const seq = ++lockSeqRef.current;
-      await acquireEntryLockRequest(
-        snapshot.book.id,
-        targetEntryNumber,
-        lockToken,
-        seq
-      );
-    } catch {
-      setPageClaimError("Network error while confirming page reservation.");
-    } finally {
-      setClaimingPage(false);
-    }
-  }
-
-  async function handleReleaseEmptyPage(pageNo: number) {
-    if (!snapshot.book) return;
-    setReleasingPage(true);
-    setFormError(null);
-    setSuccessMessage(null);
-
-    try {
-      if (
-        heldLockRef.current &&
-        heldLockRef.current.bookId === snapshot.book.id &&
-        getPageForEntry(heldLockRef.current.entryNumber) === pageNo
-      ) {
-        const held = heldLockRef.current;
-        heldLockRef.current = null;
-        await releaseEntryLockRequest(
-          held.bookId,
-          held.entryNumber,
-          held.lockToken
-        );
-      }
-
-      const res = await fetch("/api/branch/pages/claim", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          bookId: snapshot.book.id,
-          pageNo,
-        }),
-      });
-      const payload = (await res.json().catch(() => ({}))) as {
-        released?: boolean;
-        error?: string;
-        pageReservations?: BookPageReservationSummary[];
-      };
-
-      if (Array.isArray(payload.pageReservations)) {
-        setPageReservations(payload.pageReservations);
-      }
-
-      if (!res.ok || !payload.released) {
-        setFormError(payload.error ?? `Unable to release Page ${pageNo}.`);
-        return;
-      }
-
-      dismissedUnclaimedPagesRef.current.add(pageNo);
-      setLockState({ status: "idle" });
-      setSuccessMessage(
-        `Released empty Page ${pageNo} back to the shared pool for ${oppositeBranchName}.`
-      );
-    } catch {
-      setFormError("Network error while releasing empty page.");
-    } finally {
-      setReleasingPage(false);
-    }
-  }
-
   function handleSwitchToNextAvailableEntry() {
     if (nextUnlockedEntryNumber === null) {
       setFormError(
@@ -1124,8 +851,14 @@ export default function BranchRegisterClient({
       );
       return;
     }
+    setFormError(null);
+    setSubmitError(null);
     setIsCustomEntryMode(false);
-    handleEntryNumberSelected(nextUnlockedEntryNumber);
+    setForm((prev) => ({
+      ...prev,
+      entry_number: String(nextUnlockedEntryNumber),
+      page_no: String(getPageForEntry(nextUnlockedEntryNumber)),
+    }));
   }
 
   const parsedPageNo = Number(form.page_no);
@@ -1435,22 +1168,6 @@ export default function BranchRegisterClient({
       return;
     }
 
-    if (isPageReservedByOther && selectedPhysicalPageNo !== null) {
-      setFormError(
-        `Page ${selectedPhysicalPageNo} is reserved exclusively for ${selectedPageReservation?.branch_name ?? oppositeBranchName}. Please choose another page.`
-      );
-      return;
-    }
-
-    if (isPageUnclaimed && selectedPhysicalPageNo !== null) {
-      dismissedUnclaimedPagesRef.current.delete(selectedPhysicalPageNo);
-      openPageConfirmationModal(selectedPhysicalPageNo, entryNum);
-      setFormError(
-        `Please confirm Page ${selectedPhysicalPageNo} reservation before saving Entry #${entryNum}.`
-      );
-      return;
-    }
-
     if (isLockedByOtherSelected) {
       setFormError(
         `Entry #${entryNum} is currently being used by ${lockedByOtherName}. You cannot proceed while this entry is in use.`
@@ -1582,39 +1299,12 @@ export default function BranchRegisterClient({
         entry?: NotarialEntry;
         error?: string;
         reason?: string;
-        pageNo?: number;
         locked_by_name?: string;
         nextAvailableEntryNumber?: number;
-        pageReservations?: BookPageReservationSummary[];
       };
-
-      if (Array.isArray(payload.pageReservations)) {
-        setPageReservations(payload.pageReservations);
-      }
 
       if (response.status === 423) {
         heldLockRef.current = null;
-        if (
-          payload.reason === "page_confirmation_required" ||
-          payload.reason === "page_reserved_by_other_branch"
-        ) {
-          setLockState({ status: "idle" });
-          if (typeof payload.nextAvailableEntryNumber === "number") {
-            setConflictNextEntry(payload.nextAvailableEntryNumber);
-          }
-          setSubmitError(
-            payload.error ??
-              `Page ${payload.pageNo ?? targetPageNumber} cannot be saved until reserved by ${branchDisplay}.`
-          );
-          if (payload.reason === "page_confirmation_required") {
-            setShowConfirmModal(false);
-            openPageConfirmationModal(
-              payload.pageNo ?? targetPageNumber,
-              targetEntryNumber
-            );
-          }
-          return;
-        }
         if (payload.reason === "disabled_by_owner") {
           setLockState({ status: "idle" });
           if (typeof payload.nextAvailableEntryNumber === "number") {
@@ -1688,11 +1378,7 @@ export default function BranchRegisterClient({
 
       const usedAfterSave = new Set(nextUsedList);
       const isBookNowFull = findNextAvailable(usedAfterSave) === null;
-      const nextEntryNum = findNextAvailable(
-        usedAfterSave,
-        blockedEntrySet,
-        pageReservations
-      );
+      const nextEntryNum = findNextAvailable(usedAfterSave, blockedEntrySet);
       const nextLatestPage = Math.max(
         snapshot.latestPageNo,
         createdEntry.page_no
@@ -1713,7 +1399,7 @@ export default function BranchRegisterClient({
           (item) => item.id !== createdEntry.id
         );
         bookEntriesCacheRef.current = [createdEntry, ...dedupedBook].sort(
-          (a, b) => b.entry_number - a.entry_number
+          (a, b) => a.entry_number - b.entry_number
         );
       }
 
@@ -1725,7 +1411,7 @@ export default function BranchRegisterClient({
         pageCacheRef.current.set(
           createdEntry.page_no,
           [createdEntry, ...dedupedPage].sort(
-            (a, b) => b.entry_number - a.entry_number
+            (a, b) => a.entry_number - b.entry_number
           )
         );
       } else if (!snapshot.availablePageNumbers.includes(createdEntry.page_no)) {
@@ -1756,11 +1442,17 @@ export default function BranchRegisterClient({
         if (summaryScope === "book") {
           nextEntries =
             bookEntriesCacheRef.current ??
-            [createdEntry, ...prev.entries.filter((e) => e.id !== createdEntry.id)];
+            [
+              createdEntry,
+              ...prev.entries.filter((e) => e.id !== createdEntry.id),
+            ].sort((a, b) => a.entry_number - b.entry_number);
         } else if (nextLatestPage === prev.latestPageNo) {
           nextEntries =
             pageCacheRef.current.get(nextLatestPage) ??
-            [createdEntry, ...prev.entries.filter((e) => e.id !== createdEntry.id)];
+            [
+              createdEntry,
+              ...prev.entries.filter((e) => e.id !== createdEntry.id),
+            ].sort((a, b) => a.entry_number - b.entry_number);
         } else {
           nextEntries =
             pageCacheRef.current.get(nextLatestPage) ?? [createdEntry];
@@ -1840,7 +1532,6 @@ export default function BranchRegisterClient({
           setUsedEntryNumbers(nextSnap.usedEntryNumbers);
           setLockedEntries(nextSnap.lockedEntries ?? []);
           setDisabledRanges(nextSnap.disabledRanges ?? []);
-          setPageReservations(nextSnap.pageReservations ?? []);
         } else {
           setSummaryScope(snapshot.scope);
         }
@@ -1871,7 +1562,6 @@ export default function BranchRegisterClient({
         setUsedEntryNumbers(nextSnap.usedEntryNumbers);
         setLockedEntries(nextSnap.lockedEntries ?? []);
         setDisabledRanges(nextSnap.disabledRanges ?? []);
-        setPageReservations(nextSnap.pageReservations ?? []);
       } else if (bookEntriesCacheRef.current) {
         setSnapshot((prev) => ({
           ...prev,
@@ -1984,7 +1674,7 @@ export default function BranchRegisterClient({
           }
         }
         const merged = Array.from(byId.values()).sort(
-          (a, b) => b.entry_number - a.entry_number
+          (a, b) => a.entry_number - b.entry_number
         );
         bookEntriesCacheRef.current = merged;
         return { ...nextSnap, entries: merged };
@@ -2182,20 +1872,6 @@ export default function BranchRegisterClient({
                   <span className="font-mono font-semibold tabular-nums text-[#1B2A4A]">
                     Series {snapshot.book.series_year}
                   </span>
-                  {canReleaseCurrentPage && selectedPhysicalPageNo !== null && (
-                    <button
-                      type="button"
-                      disabled={releasingPage}
-                      onClick={() =>
-                        void handleReleaseEmptyPage(selectedPhysicalPageNo)
-                      }
-                      className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-amber-300 bg-[#FFFBEB] px-2.5 py-1 text-xs font-semibold text-[#78350F] transition hover:bg-amber-100 disabled:opacity-50"
-                    >
-                      {releasingPage
-                        ? "Releasing..."
-                        : `Release Empty Page ${selectedPhysicalPageNo}`}
-                    </button>
-                  )}
                 </div>
 
                 <button
@@ -2286,7 +1962,6 @@ export default function BranchRegisterClient({
           <EncodeEntryWorkspace
             snapshot={snapshot}
             branchDisplay={branchDisplay}
-            oppositeBranchName={oppositeBranchName}
             form={form}
             setForm={setForm}
             entryOptions={entryOptions}
@@ -2294,16 +1969,9 @@ export default function BranchRegisterClient({
             usedEntrySet={usedEntrySet}
             lockedByOtherMap={lockedByOtherMap}
             disabledEntryReasonMap={disabledEntryReasonMap}
-            reservationByPageMap={reservationByPageMap}
             lockState={lockState}
             parsedEntryNumber={parsedEntryNumber}
             previewPageNo={previewPageNo}
-            selectedPhysicalPageNo={selectedPhysicalPageNo}
-            selectedPageReservation={selectedPageReservation}
-            isPageReservedByOther={isPageReservedByOther}
-            isPageUnclaimed={isPageUnclaimed}
-            canReleaseCurrentPage={canReleaseCurrentPage}
-            releasingPage={releasingPage}
             isCustomEntryMode={isCustomEntryMode}
             setIsCustomEntryMode={setIsCustomEntryMode}
             isOutOfBoundsEntry={isOutOfBoundsEntry}
@@ -2319,12 +1987,6 @@ export default function BranchRegisterClient({
             selectedFiles={selectedFiles}
             filePickerError={filePickerError}
             pageEntriesByNumber={pageEntriesByNumber}
-            onEntryNumberSelected={handleEntryNumberSelected}
-            onRequestConfirmPage={(pageNo, targetEntry) => {
-              dismissedUnclaimedPagesRef.current.delete(pageNo);
-              openPageConfirmationModal(pageNo, targetEntry);
-            }}
-            onReleaseEmptyPage={(pageNo) => void handleReleaseEmptyPage(pageNo)}
             onSelectFiles={handleSelectFiles}
             onRemoveSelectedFile={handleRemoveSelectedFile}
             onUpdateSelectedFileLabel={handleUpdateSelectedFileLabel}
@@ -2887,101 +2549,6 @@ export default function BranchRegisterClient({
           </section>
         )}
       </div>
-
-      {/* Page Reservation Confirmation Modal */}
-      {pendingPageConfirm && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confirm-page-reservation-title"
-        >
-          <div className="w-[94vw] overflow-hidden rounded-xl border border-[#DFD7C8] bg-white shadow-xl sm:max-w-lg">
-            <div className="flex items-start justify-between gap-3 border-b border-[#EAE3D5] bg-[#FAF7F1] px-5 py-4 sm:px-6">
-              <div>
-                <span className="inline-flex rounded-full bg-[#1B2A4A] px-2.5 py-0.5 text-xs font-semibold text-[#F4DDA8]">
-                  {branchDisplay}
-                </span>
-                <h3
-                  id="confirm-page-reservation-title"
-                  className="mt-1.5 font-serif text-lg font-bold text-[#1B2A4A]"
-                >
-                  Confirm Page {pendingPageConfirm.pageNo} Reservation (Entries{" "}
-                  {pendingPageConfirm.startEntry}&ndash;
-                  {pendingPageConfirm.endEntry})
-                </h3>
-              </div>
-              <button
-                type="button"
-                disabled={claimingPage}
-                onClick={() => {
-                  dismissedUnclaimedPagesRef.current.add(
-                    pendingPageConfirm.pageNo
-                  );
-                  setPendingPageConfirm(null);
-                  setPageClaimError(null);
-                }}
-                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg p-1.5 text-slate-500 hover:bg-white hover:text-slate-800"
-                aria-label="Close modal"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <div className="space-y-4 px-5 py-5 sm:px-6">
-              <div className="flex items-start gap-3 rounded-lg border border-amber-300 bg-[#FFFBEB] p-3.5 text-sm text-[#78350F]">
-                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
-                <p>
-                  Please confirm that <strong>{oppositeBranchName}</strong> will
-                  not be using Page {pendingPageConfirm.pageNo}. Because each
-                  physical page holds 5 entries for a single branch, confirming
-                  reserves Entries {pendingPageConfirm.startEntry}&ndash;
-                  {pendingPageConfirm.endEntry} exclusively for{" "}
-                  <strong>{branchDisplay}</strong>.
-                </p>
-              </div>
-
-              {pageClaimError && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2 rounded-lg border border-red-300 bg-[#FEF2F2] px-4 py-3 text-sm text-[#7F1D1D]"
-                >
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
-                  <span>{pageClaimError}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-col-reverse gap-2 border-t border-[#EAE3D5] bg-[#FAF7F1] px-5 py-4 sm:flex-row sm:items-center sm:justify-end sm:gap-3 sm:px-6">
-              <button
-                type="button"
-                disabled={claimingPage}
-                onClick={() => {
-                  dismissedUnclaimedPagesRef.current.add(
-                    pendingPageConfirm.pageNo
-                  );
-                  setPendingPageConfirm(null);
-                  setPageClaimError(null);
-                }}
-                className="min-h-[44px] w-full rounded-lg border border-[#DFD7C8] bg-white px-4 py-2 text-sm font-medium text-[#1B2A4A] transition hover:bg-[#FAF7F1] disabled:opacity-50 sm:w-auto"
-              >
-                Cancel / Choose Another Page
-              </button>
-              <button
-                type="button"
-                disabled={claimingPage}
-                onClick={() => void handleConfirmPageReservation()}
-                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#1B2A4A] px-5 py-2 text-sm font-semibold text-white transition hover:bg-[#121D36] disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
-              >
-                <ShieldCheck className="h-4 w-4 text-[#DFBE78]" />
-                {claimingPage
-                  ? "Reserving Page..."
-                  : `Confirm & Reserve Page ${pendingPageConfirm.pageNo}`}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Mandatory Pre-Upload Confirmation Modal */}
       {showConfirmModal && (

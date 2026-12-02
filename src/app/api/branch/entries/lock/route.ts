@@ -2,17 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
   canAccessBranchPortal,
-  getBranchDisplayName,
   getValidSession,
 } from "@/lib/auth/session";
 import {
   fetchActiveEntryLocksForBook,
-  fetchBookPageReservations,
   fetchDisabledRangesForBook,
   findDisabledRangeForEntry,
   formatBranchLockHolderName,
   formatDisabledRangeErrorMessage,
-  getPageForEntry,
   getSharedActiveBook,
   MAX_ENTRY_NUMBER,
 } from "@/lib/branch/register";
@@ -130,19 +127,16 @@ export async function POST(request: NextRequest) {
       currentLockToken: lockToken,
       branchUserId: userId,
     };
-    const pageNo = getPageForEntry(entryNumber);
 
-    const [disabledRanges, pageReservations, existingEntryRes] =
-      await Promise.all([
-        fetchDisabledRangesForBook(bookRow.id, supabase),
-        fetchBookPageReservations(bookRow.id, valid.branch.id, supabase),
-        supabase
-          .from("notarial_entries")
-          .select("id")
-          .eq("book_id", bookRow.id)
-          .eq("entry_number", entryNumber)
-          .maybeSingle(),
-      ]);
+    const [disabledRanges, existingEntryRes] = await Promise.all([
+      fetchDisabledRangesForBook(bookRow.id, supabase),
+      supabase
+        .from("notarial_entries")
+        .select("id")
+        .eq("book_id", bookRow.id)
+        .eq("entry_number", entryNumber)
+        .maybeSingle(),
+    ]);
 
     if (existingEntryRes.error) {
       throw new Error(existingEntryRes.error.message);
@@ -161,7 +155,6 @@ export async function POST(request: NextRequest) {
           message: `Entry #${entryNumber} is already saved in Book ${sharedBook.book_no}.`,
           lockedEntries,
           disabledRanges,
-          pageReservations,
         },
         { status: 409 }
       );
@@ -185,51 +178,6 @@ export async function POST(request: NextRequest) {
           disabled_range: disabledMatch,
           disabledRanges,
           lockedEntries,
-          pageReservations,
-        },
-        { status: 423 }
-      );
-    }
-
-    const pageReservation = pageReservations.find(
-      (resv) => resv.page_no === pageNo
-    );
-    if (!pageReservation) {
-      const lockedEntries = await fetchActiveEntryLocksForBook(
-        bookRow.id,
-        lockContext,
-        supabase
-      );
-      return NextResponse.json(
-        {
-          acquired: false,
-          reason: "page_confirmation_required",
-          pageNo,
-          message: `Page ${pageNo} must be confirmed and reserved for ${getBranchDisplayName(valid.branch)} before locking Entry #${entryNumber}.`,
-          lockedEntries,
-          disabledRanges,
-          pageReservations,
-        },
-        { status: 423 }
-      );
-    }
-
-    if (!pageReservation.is_own_branch) {
-      const lockedEntries = await fetchActiveEntryLocksForBook(
-        bookRow.id,
-        lockContext,
-        supabase
-      );
-      return NextResponse.json(
-        {
-          acquired: false,
-          reason: "page_reserved_by_other_branch",
-          pageNo,
-          owner_branch_name: pageReservation.branch_name,
-          message: `Entry #${entryNumber} (Page ${pageNo}) is reserved exclusively for ${pageReservation.branch_name}.`,
-          lockedEntries,
-          disabledRanges,
-          pageReservations,
         },
         { status: 423 }
       );
@@ -270,24 +218,15 @@ export async function POST(request: NextRequest) {
     );
 
     if (!acquired) {
-      const reason =
-        typeof result?.reason === "string" && result.reason
-          ? result.reason
-          : "locked_by_other";
       return NextResponse.json(
         {
           acquired: false,
-          reason,
-          pageNo,
+          reason: result?.reason ?? "locked_by_other",
           locked_by_name: lockedByName,
           expires_at: expiresAt,
-          message:
-            reason === "page_reserved_by_other_branch"
-              ? `Entry #${entryNumber} (Page ${pageNo}) is reserved exclusively for another branch.`
-              : `Entry #${entryNumber} is currently being used by ${lockedByName}.`,
+          message: `Entry #${entryNumber} is currently being used by ${lockedByName}.`,
           lockedEntries,
           disabledRanges,
-          pageReservations,
         },
         { status: 423 }
       );
@@ -299,7 +238,6 @@ export async function POST(request: NextRequest) {
       expires_at: expiresAt,
       lockedEntries,
       disabledRanges,
-      pageReservations,
     });
   } catch (err) {
     console.error("POST /api/branch/entries/lock failed:", err);
