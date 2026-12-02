@@ -46,7 +46,7 @@ export default function PrintRegisterClient({
     allEntriesCacheRef.current === null
   ) {
     allEntriesCacheRef.current = [...snapshot.entries].sort(
-      (a, b) => a.entry_number - b.entry_number
+      (a, b) => a.page_no - b.page_no || a.entry_number - b.entry_number
     );
   } else if (snapshot.initialSelectedPage !== "all") {
     const initialNum = Number(snapshot.initialSelectedPage);
@@ -56,7 +56,9 @@ export default function PrintRegisterClient({
     ) {
       pageCacheRef.current.set(
         initialNum,
-        [...snapshot.entries].sort((a, b) => a.entry_number - b.entry_number)
+        [...snapshot.entries].sort(
+          (a, b) => a.page_no - b.page_no || a.entry_number - b.entry_number
+        )
       );
     }
   }
@@ -81,7 +83,7 @@ export default function PrintRegisterClient({
         if (res.ok) {
           const data = (await res.json()) as BranchRegisterSnapshot;
           const sorted = [...data.entries].sort(
-            (a, b) => a.entry_number - b.entry_number
+            (a, b) => a.page_no - b.page_no || a.entry_number - b.entry_number
           );
           allEntriesCacheRef.current = sorted;
           setEntriesState(sorted);
@@ -116,7 +118,7 @@ export default function PrintRegisterClient({
       if (res.ok) {
         const data = (await res.json()) as BranchRegisterSnapshot;
         const sorted = [...data.entries].sort(
-          (a, b) => a.entry_number - b.entry_number
+          (a, b) => a.page_no - b.page_no || a.entry_number - b.entry_number
         );
         pageCacheRef.current.set(pageNum, sorted);
         setEntriesState(sorted);
@@ -128,7 +130,7 @@ export default function PrintRegisterClient({
 
   const visiblePages = useMemo(() => {
     const ascendingEntries = [...entriesState].sort(
-      (a, b) => a.entry_number - b.entry_number
+      (a, b) => a.page_no - b.page_no || a.entry_number - b.entry_number
     );
 
     if (selectedPage === "all") {
@@ -202,6 +204,11 @@ export default function PrintRegisterClient({
           <span className="inline-flex min-h-[36px] items-center rounded-full border border-[#B48A3E]/50 bg-[#1B2A4A] px-3 py-1 text-xs font-semibold text-[#F4DDA8]">
             {branchDisplay}
           </span>
+          {snapshot.book && (
+            <span className="inline-flex min-h-[36px] items-center rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-3 py-1 font-mono text-xs font-semibold text-[#1B2A4A]">
+              Book {snapshot.bookDisplayNo} &bull; Unified Register (GenSan &amp; Malungon)
+            </span>
+          )}
         </div>
 
         <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">

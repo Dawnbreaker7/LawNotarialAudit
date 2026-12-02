@@ -15,7 +15,10 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import type { BranchRegisterSnapshot } from "@/lib/branch/register";
+import type {
+  BookPageReservationSummary,
+  BranchRegisterSnapshot,
+} from "@/lib/branch/register";
 import { buildAuditAttachmentTarget } from "@/lib/storage/naming";
 import type { NotarialEntry, PaymentType } from "@/types/database";
 
@@ -134,6 +137,7 @@ export function PaymentTypePill({ paymentType }: { paymentType: PaymentType }) {
 interface EncodeEntryWorkspaceProps {
   snapshot: BranchRegisterSnapshot;
   branchDisplay: string;
+  oppositeBranchName: string;
   form: EntryFormState;
   setForm: React.Dispatch<React.SetStateAction<EntryFormState>>;
   entryOptions: number[];
@@ -141,9 +145,16 @@ interface EncodeEntryWorkspaceProps {
   usedEntrySet: Set<number>;
   lockedByOtherMap: Map<number, string>;
   disabledEntryReasonMap: Map<number, string>;
+  reservationByPageMap: Map<number, BookPageReservationSummary>;
   lockState: EntryLockState;
   parsedEntryNumber: number;
   previewPageNo: number;
+  selectedPhysicalPageNo: number | null;
+  selectedPageReservation: BookPageReservationSummary | null;
+  isPageReservedByOther: boolean;
+  isPageUnclaimed: boolean;
+  canReleaseCurrentPage: boolean;
+  releasingPage: boolean;
   isCustomEntryMode: boolean;
   setIsCustomEntryMode: React.Dispatch<React.SetStateAction<boolean>>;
   isOutOfBoundsEntry: boolean;
@@ -159,6 +170,9 @@ interface EncodeEntryWorkspaceProps {
   selectedFiles: PendingAttachmentFile[];
   filePickerError: string | null;
   pageEntriesByNumber: Map<number, NotarialEntry>;
+  onEntryNumberSelected: (entryNo: number) => void;
+  onRequestConfirmPage: (pageNo: number, targetEntryNumber?: number) => void;
+  onReleaseEmptyPage: (pageNo: number) => void;
   onSelectFiles: (files: FileList | null) => void;
   onRemoveSelectedFile: (fileId: string) => void;
   onUpdateSelectedFileLabel: (fileId: string, label: string) => void;
@@ -171,6 +185,7 @@ interface EncodeEntryWorkspaceProps {
 export default function EncodeEntryWorkspace({
   snapshot,
   branchDisplay,
+  oppositeBranchName,
   form,
   setForm,
   entryOptions,
@@ -178,9 +193,16 @@ export default function EncodeEntryWorkspace({
   usedEntrySet,
   lockedByOtherMap,
   disabledEntryReasonMap,
+  reservationByPageMap,
   lockState,
   parsedEntryNumber,
   previewPageNo,
+  selectedPhysicalPageNo,
+  selectedPageReservation,
+  isPageReservedByOther,
+  isPageUnclaimed,
+  canReleaseCurrentPage,
+  releasingPage,
   isCustomEntryMode,
   setIsCustomEntryMode,
   isOutOfBoundsEntry,
@@ -196,6 +218,9 @@ export default function EncodeEntryWorkspace({
   selectedFiles,
   filePickerError,
   pageEntriesByNumber,
+  onEntryNumberSelected,
+  onRequestConfirmPage,
+  onReleaseEmptyPage,
   onSelectFiles,
   onRemoveSelectedFile,
   onUpdateSelectedFileLabel,
@@ -225,17 +250,15 @@ export default function EncodeEntryWorkspace({
     snapshot.isBookFull ||
     isDuplicateSelected ||
     isDisabledByOwnerSelected ||
+    isPageReservedByOther ||
+    isPageUnclaimed ||
     isLockedByOtherSelected ||
     isOutOfBoundsEntry ||
     isOutOfBoundsPage ||
     !hasValidAmountPaid;
 
   function handleSelectEntryNumber(entryNo: number) {
-    setForm((prev) => ({
-      ...prev,
-      entry_number: String(entryNo),
-      page_no: String(getPageForEntry(entryNo)),
-    }));
+    onEntryNumberSelected(entryNo);
   }
 
   function handleDrop(event: DragEvent<HTMLDivElement>) {
@@ -334,23 +357,26 @@ export default function EncodeEntryWorkspace({
                       onChange={(e) => {
                         const raw = e.target.value;
                         const num = Number(raw);
-                        setForm((prev) => ({
-                          ...prev,
-                          entry_number: raw,
-                          page_no:
-                            Number.isInteger(num) &&
-                            num >= 1 &&
-                            num <= MAX_ENTRY_NUMBER
-                              ? String(getPageForEntry(num))
-                              : prev.page_no,
-                        }));
+                        if (
+                          Number.isInteger(num) &&
+                          num >= 1 &&
+                          num <= MAX_ENTRY_NUMBER
+                        ) {
+                          onEntryNumberSelected(num);
+                        } else {
+                          setForm((prev) => ({
+                            ...prev,
+                            entry_number: raw,
+                          }));
+                        }
                       }}
                       className={`min-h-[44px] w-full rounded-lg border px-3 py-2 font-mono text-base font-semibold tabular-nums text-[#1C2434] focus:outline-none md:text-sm ${
                         isDuplicateSelected ||
                         isOutOfBoundsEntry ||
+                        isPageReservedByOther ||
                         isLockedByOtherSelected
                           ? "border-red-500 bg-[#FEF2F2]"
-                          : isDisabledByOwnerSelected
+                          : isDisabledByOwnerSelected || isPageUnclaimed
                             ? "border-amber-500 bg-[#FFFBEB]"
                             : "border-[#DFD7C8] bg-white focus:border-[#1B2A4A]"
                       }`}
@@ -363,21 +389,23 @@ export default function EncodeEntryWorkspace({
                       onChange={(e) => {
                         const raw = e.target.value;
                         const num = Number(raw);
-                        setForm((prev) => ({
-                          ...prev,
-                          entry_number: raw,
-                          page_no:
-                            Number.isInteger(num) &&
-                            num >= 1 &&
-                            num <= MAX_ENTRY_NUMBER
-                              ? String(getPageForEntry(num))
-                              : prev.page_no,
-                        }));
+                        if (
+                          Number.isInteger(num) &&
+                          num >= 1 &&
+                          num <= MAX_ENTRY_NUMBER
+                        ) {
+                          onEntryNumberSelected(num);
+                        } else {
+                          setForm((prev) => ({
+                            ...prev,
+                            entry_number: raw,
+                          }));
+                        }
                       }}
                       className={`min-h-[44px] w-full rounded-lg border px-3 py-2 font-mono text-base font-semibold tabular-nums text-[#1C2434] focus:outline-none md:text-sm ${
-                        isLockedByOtherSelected
+                        isPageReservedByOther || isLockedByOtherSelected
                           ? "border-red-500 bg-[#FEF2F2]"
-                          : isDisabledByOwnerSelected
+                          : isDisabledByOwnerSelected || isPageUnclaimed
                             ? "border-amber-500 bg-[#FFFBEB]"
                             : "border-[#DFD7C8] bg-white focus:border-[#1B2A4A]"
                       }`}
@@ -386,6 +414,11 @@ export default function EncodeEntryWorkspace({
                         <option value="">Book Full (525 / 525)</option>
                       ) : (
                         entryOptions.map((num) => {
+                          const entryPageNo = getPageForEntry(num);
+                          const pageResv = reservationByPageMap.get(entryPageNo);
+                          const isReservedOther = Boolean(
+                            pageResv && !pageResv.is_own_branch
+                          );
                           const isUsed = usedEntrySet.has(num);
                           const isDisabledByOwner =
                             !isUsed && disabledEntryReasonMap.has(num);
@@ -396,16 +429,23 @@ export default function EncodeEntryWorkspace({
                               key={num}
                               value={String(num)}
                               disabled={
-                                isUsed || isDisabledByOwner || isLockedOther
+                                isUsed ||
+                                isDisabledByOwner ||
+                                isReservedOther ||
+                                isLockedOther
                               }
                             >
                               {isUsed
-                                ? `Entry #${num} — Used (Locked)`
+                                ? `Entry #${num} (Page ${entryPageNo}) — Used (Locked)`
                                 : isDisabledByOwner
-                                  ? `Entry #${num} — Disabled by Owner`
-                                  : isLockedOther
-                                    ? `Entry #${num} — In use by ${holderName}`
-                                    : `Entry #${num} (Available)`}
+                                  ? `Entry #${num} (Page ${entryPageNo}) — Disabled by Owner`
+                                  : isReservedOther
+                                    ? `Entry #${num} (Page ${entryPageNo}) — Reserved for ${pageResv?.branch_name ?? oppositeBranchName}`
+                                    : isLockedOther
+                                      ? `Entry #${num} (Page ${entryPageNo}) — In use by ${holderName}`
+                                      : pageResv?.is_own_branch
+                                        ? `Entry #${num} (Page ${entryPageNo} • Your Branch)`
+                                        : `Entry #${num} (Page ${entryPageNo} • Unclaimed — Confirm to Use)`}
                             </option>
                           );
                         })
@@ -425,8 +465,8 @@ export default function EncodeEntryWorkspace({
                       role="alert"
                       className="mt-1.5 text-xs font-medium text-[#7F1D1D]"
                     >
-                      Entry No. #{parsedEntryNumber} is already used by{" "}
-                      {branchDisplay} and cannot be selected.
+                      Entry No. #{parsedEntryNumber} is already used in Book{" "}
+                      {snapshot.bookDisplayNo} and cannot be selected.
                     </p>
                   ) : isDisabledByOwnerSelected ? (
                     <p
@@ -436,6 +476,32 @@ export default function EncodeEntryWorkspace({
                       Disabled by Owner
                       {disabledByOwnerReason ? `: ${disabledByOwnerReason}` : "."}
                     </p>
+                  ) : isPageReservedByOther ? (
+                    <p
+                      role="alert"
+                      className="mt-1.5 text-xs font-medium text-[#7F1D1D]"
+                    >
+                      Page {selectedPhysicalPageNo} is reserved exclusively for{" "}
+                      {selectedPageReservation?.branch_name ?? oppositeBranchName}.
+                    </p>
+                  ) : isPageUnclaimed && selectedPhysicalPageNo !== null ? (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-[#FFFBEB] px-2.5 py-0.5 text-xs font-semibold text-[#78350F]">
+                        Page {selectedPhysicalPageNo} &bull; Unclaimed — Confirm to Use
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onRequestConfirmPage(
+                            selectedPhysicalPageNo,
+                            parsedEntryNumber
+                          )
+                        }
+                        className="text-xs font-semibold text-[#1B2A4A] underline underline-offset-2 hover:text-[#121D36]"
+                      >
+                        Confirm &amp; Reserve Page {selectedPhysicalPageNo}
+                      </button>
+                    </div>
                   ) : isLockedByOtherSelected ? (
                     <p
                       role="alert"
@@ -1021,6 +1087,66 @@ export default function EncodeEntryWorkspace({
               </div>
             )}
 
+            {isPageReservedByOther && selectedPhysicalPageNo !== null && (
+              <div
+                role="alert"
+                className="flex flex-col gap-3 rounded-lg border border-red-300 bg-[#FEF2F2] p-3.5 text-sm text-[#7F1D1D] sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex items-start gap-2">
+                  <Lock className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+                  <span className="font-medium">
+                    Page {selectedPhysicalPageNo} is reserved exclusively for{" "}
+                    <strong>
+                      {selectedPageReservation?.branch_name ??
+                        oppositeBranchName}
+                    </strong>
+                    . Each 5-entry page belongs to a single office.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onSwitchToNextAvailableEntry}
+                  disabled={nextUnlockedEntryNumber === null}
+                  className="inline-flex min-h-[44px] shrink-0 items-center justify-center rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#121D36] disabled:opacity-50"
+                >
+                  Switch to Next Available Entry
+                  {nextUnlockedEntryNumber !== null
+                    ? ` (#${nextUnlockedEntryNumber})`
+                    : ""}
+                </button>
+              </div>
+            )}
+
+            {isPageUnclaimed && selectedPhysicalPageNo !== null && (
+              <div
+                role="alert"
+                className="flex flex-col gap-3 rounded-lg border border-amber-300 bg-[#FFFBEB] p-3.5 text-sm text-[#78350F] sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                  <span className="font-medium">
+                    Page {selectedPhysicalPageNo} is currently unclaimed. Confirm
+                    that {oppositeBranchName} will not use Page{" "}
+                    {selectedPhysicalPageNo} before saving.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRequestConfirmPage(
+                      selectedPhysicalPageNo,
+                      Number.isInteger(parsedEntryNumber)
+                        ? parsedEntryNumber
+                        : undefined
+                    )
+                  }
+                  className="inline-flex min-h-[44px] shrink-0 items-center justify-center rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#121D36]"
+                >
+                  Confirm &amp; Reserve Page {selectedPhysicalPageNo}
+                </button>
+              </div>
+            )}
+
             {isLockedByOtherSelected && (
               <div
                 role="alert"
@@ -1093,17 +1219,64 @@ export default function EncodeEntryWorkspace({
         >
           {/* Target Page 5-Slot Tracker */}
           <div className="rounded-xl border border-[#DFD7C8] bg-white p-5 shadow-xs">
-            <div className="flex items-center justify-between gap-2 border-b border-[#EAE3D5] pb-3">
-              <h3 className="font-serif text-base font-bold text-[#1B2A4A]">
-                Page {previewPageNo} Slots
-              </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EAE3D5] pb-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-serif text-base font-bold text-[#1B2A4A]">
+                  Page {previewPageNo} Slots
+                </h3>
+                {(() => {
+                  const previewResv = reservationByPageMap.get(previewPageNo);
+                  if (previewResv?.is_own_branch) {
+                    return (
+                      <span className="rounded-full border border-emerald-300 bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#065F46]">
+                        Page {previewPageNo} &bull; Your Branch
+                      </span>
+                    );
+                  }
+                  if (previewResv && !previewResv.is_own_branch) {
+                    return (
+                      <span className="rounded-full border border-red-300 bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-semibold text-[#7F1D1D]">
+                        Reserved for {previewResv.branch_name}
+                      </span>
+                    );
+                  }
+                  return (
+                    <span className="rounded-full border border-amber-300 bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-semibold text-[#78350F]">
+                      Page {previewPageNo} &bull; Unclaimed
+                    </span>
+                  );
+                })()}
+              </div>
               <span className="font-mono text-xs font-semibold tabular-nums text-[#64748B]">
                 #{slotStart}&ndash;#{Math.min(MAX_ENTRY_NUMBER, slotStart + 4)}
               </span>
             </div>
 
+            {canReleaseCurrentPage &&
+              selectedPhysicalPageNo === previewPageNo && (
+                <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-[#EAE3D5] bg-[#FAF7F1] px-3 py-2">
+                  <span className="text-xs text-[#64748B]">
+                    Page {previewPageNo} has 0 saved entries.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={releasingPage}
+                    onClick={() => onReleaseEmptyPage(previewPageNo)}
+                    className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-amber-300 bg-[#FFFBEB] px-2.5 py-1 text-xs font-semibold text-[#78350F] transition hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    {releasingPage
+                      ? "Releasing..."
+                      : `Release Empty Page ${previewPageNo}`}
+                  </button>
+                </div>
+              )}
+
             <div className="mt-3 space-y-2">
               {slotNumbers.map((slotNo) => {
+                const slotResv = reservationByPageMap.get(previewPageNo);
+                const isSlotReservedOther = Boolean(
+                  slotResv && !slotResv.is_own_branch
+                );
                 const isUsed = usedEntrySet.has(slotNo);
                 const disabledReason = disabledEntryReasonMap.get(slotNo);
                 const holderName = lockedByOtherMap.get(slotNo);
@@ -1162,6 +1335,23 @@ export default function EncodeEntryWorkspace({
                       </span>
                       <span className="truncate font-semibold">
                         In use by {holderName}
+                      </span>
+                    </div>
+                  );
+                }
+
+                if (isSlotReservedOther) {
+                  return (
+                    <div
+                      key={slotNo}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-[#FEF2F2] px-3 py-2 text-xs text-[#7F1D1D]"
+                    >
+                      <span className="font-mono font-bold tabular-nums">
+                        Entry #{slotNo}
+                      </span>
+                      <span className="inline-flex items-center gap-1 truncate font-semibold">
+                        <Lock className="h-3 w-3 shrink-0" />
+                        Reserved ({slotResv?.branch_name ?? oppositeBranchName})
                       </span>
                     </div>
                   );

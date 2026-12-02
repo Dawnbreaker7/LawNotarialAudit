@@ -1,6 +1,7 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getBranchDisplayName, type ValidSession } from "@/lib/auth/session";
 import type {
+  BranchCode,
   EntryAttachment,
   NotarialBook,
   NotarialEntry,
@@ -55,6 +56,21 @@ export interface DisabledRangeSummary {
   reason: string | null;
 }
 
+export interface BookPageReservationSummary {
+  page_no: number;
+  branch_id: string;
+  branch_code: BranchCode | string;
+  branch_name: string;
+  claimed_by_name: string | null;
+  claimed_at?: string;
+  is_own_branch: boolean;
+}
+
+export interface BranchRegisterEntry extends NotarialEntry {
+  branch_code?: BranchCode;
+  branch_name?: string;
+}
+
 export interface BranchRegisterSnapshot {
   branch: {
     id: string;
@@ -68,10 +84,11 @@ export interface BranchRegisterSnapshot {
   book: NotarialBook | null;
   scope: "page" | "book";
   loadedPageNo: number | null;
-  entries: NotarialEntry[];
+  entries: BranchRegisterEntry[];
   usedEntryNumbers: number[];
   lockedEntries: LockedEntrySummary[];
   disabledRanges: DisabledRangeSummary[];
+  pageReservations: BookPageReservationSummary[];
   availablePageNumbers: number[];
   counts: BranchEntryCounts;
   nextAvailableEntryNumber: number | null;
@@ -94,7 +111,7 @@ export interface BranchPrintSnapshot {
   latestPageNo: number;
   availablePageNumbers: number[];
   initialSelectedPage: string;
-  entries: NotarialEntry[];
+  entries: BranchRegisterEntry[];
 }
 
 export function getPageForEntry(entryNo: number): number {
@@ -106,9 +123,20 @@ export function getPageForEntry(entryNo: number): number {
 
 export const calculatePageNo = getPageForEntry;
 
+export function getPageEntryRange(pageNo: number): {
+  startEntry: number;
+  endEntry: number;
+} {
+  const safePage = Math.min(MAX_PAGE_NO, Math.max(MIN_PAGE_NO, pageNo));
+  const startEntry = (safePage - MIN_PAGE_NO) * ENTRIES_PER_PAGE + 1;
+  const endEntry = Math.min(MAX_ENTRY_NUMBER, startEntry + ENTRIES_PER_PAGE - 1);
+  return { startEntry, endEntry };
+}
+
 export function computeNextAvailableEntryNumber(
   usedNumbers: Iterable<number>,
-  blockedNumbers?: Iterable<number>
+  blockedNumbers?: Iterable<number>,
+  pageReservations?: BookPageReservationSummary[]
 ): number | null {
   const blockedSet = new Set(usedNumbers);
   if (blockedNumbers) {
@@ -116,6 +144,42 @@ export function computeNextAvailableEntryNumber(
       blockedSet.add(num);
     }
   }
+
+  if (pageReservations && pageReservations.length > 0) {
+    const ownPages = new Set<number>();
+    const otherPages = new Set<number>();
+    for (const resv of pageReservations) {
+      if (resv.is_own_branch) {
+        ownPages.add(resv.page_no);
+      } else {
+        otherPages.add(resv.page_no);
+      }
+    }
+
+    // Prefer open entries on a page already claimed by the current branch first.
+    if (ownPages.size > 0) {
+      for (let candidate = 1; candidate <= MAX_ENTRY_NUMBER; candidate += 1) {
+        if (
+          ownPages.has(getPageForEntry(candidate)) &&
+          !blockedSet.has(candidate)
+        ) {
+          return candidate;
+        }
+      }
+    }
+
+    // Otherwise pick the first open entry on an unclaimed page (skipping other branch pages).
+    for (let candidate = 1; candidate <= MAX_ENTRY_NUMBER; candidate += 1) {
+      if (
+        !otherPages.has(getPageForEntry(candidate)) &&
+        !blockedSet.has(candidate)
+      ) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   for (let candidate = 1; candidate <= MAX_ENTRY_NUMBER; candidate += 1) {
     if (!blockedSet.has(candidate)) {
       return candidate;
@@ -131,8 +195,10 @@ function normalizeBranchEntry(
     review_status?: string | null;
     attachments?: unknown;
   },
-  hasAttachmentsField: boolean
-): NotarialEntry {
+  hasAttachmentsField: boolean,
+  branchLookup?: Map<string, { branch_code: BranchCode; branch_name: string }>
+): BranchRegisterEntry {
+  const branchMeta = branchLookup?.get(row.branch_id);
   return {
     ...row,
     secondary_parties: row.secondary_parties ?? null,
@@ -148,7 +214,82 @@ function normalizeBranchEntry(
       hasAttachmentsField && Array.isArray(row.attachments)
         ? (row.attachments as EntryAttachment[])
         : [],
+    ...(branchMeta
+      ? {
+          branch_code: branchMeta.branch_code,
+          branch_name: branchMeta.branch_name,
+        }
+      : {}),
   };
+}
+
+/**
+ * Formats the lock holder label so peer branches see both staff name and branch office.
+ */
+export function formatBranchLockHolderName(valid: ValidSession): string {
+  const branchDisplay = getBranchDisplayName(valid.branch);
+  const staffName = valid.staff_name?.trim();
+  if (staffName) {
+    return `${staffName} (${branchDisplay})`;
+  }
+  return branchDisplay || "Branch Staff";
+}
+
+/**
+ * Resolves the single shared active notarial book across all branches,
+ * preferring GenSan's active book or the latest active book by series_year and book_no.
+ */
+export async function getSharedActiveBook(
+  supabaseClient?: ReturnType<typeof createAdminClient>
+): Promise<NotarialBook | null> {
+  const supabase = supabaseClient ?? createAdminClient();
+  const [booksRes, branchesRes] = await Promise.all([
+    supabase
+      .from("notarial_books")
+      .select(BOOK_SELECT)
+      .eq("is_active", true)
+      .order("series_year", { ascending: false })
+      .order("book_no", { ascending: false }),
+    supabase
+      .from("branches")
+      .select("id, branch_code, is_dev")
+      .eq("is_dev", false)
+      .in("branch_code", ["GENSAN", "MALUNGON"]),
+  ]);
+
+  if (booksRes.error) {
+    throw new Error(booksRes.error.message);
+  }
+  if (branchesRes.error) {
+    throw new Error(branchesRes.error.message);
+  }
+
+  const operatingBranchIds = new Set<string>();
+  let gensanBranchId: string | null = null;
+  for (const b of branchesRes.data ?? []) {
+    operatingBranchIds.add(b.id);
+    if (b.branch_code === "GENSAN") {
+      gensanBranchId = b.id;
+    }
+  }
+
+  const activeBooks = ((booksRes.data ?? []) as NotarialBook[]).filter(
+    (bk) => operatingBranchIds.size === 0 || operatingBranchIds.has(bk.branch_id)
+  );
+  if (activeBooks.length === 0) {
+    return null;
+  }
+
+  if (gensanBranchId) {
+    const gensanActive = activeBooks.find(
+      (bk) => bk.branch_id === gensanBranchId
+    );
+    if (gensanActive) {
+      return gensanActive;
+    }
+  }
+
+  return activeBooks[0] ?? null;
 }
 
 export async function getActiveBranchBook(
@@ -309,34 +450,111 @@ export async function fetchDisabledRangesForBook(
   }
 }
 
+async function fetchBranchLookup(
+  supabase: ReturnType<typeof createAdminClient>
+): Promise<Map<string, { branch_code: BranchCode; branch_name: string }>> {
+  const { data, error } = await supabase
+    .from("branches")
+    .select("id, branch_code, branch_name");
+
+  if (error) {
+    console.warn("Non-fatal warning loading branches:", error.message);
+    return new Map();
+  }
+
+  const map = new Map<
+    string,
+    { branch_code: BranchCode; branch_name: string }
+  >();
+  for (const row of data ?? []) {
+    map.set(row.id, {
+      branch_code: row.branch_code as BranchCode,
+      branch_name: getBranchDisplayName(row),
+    });
+  }
+  return map;
+}
+
+export async function fetchBookPageReservations(
+  bookId: string,
+  currentBranchId?: string | null,
+  supabaseClient?: ReturnType<typeof createAdminClient>,
+  existingBranchLookup?: Map<
+    string,
+    { branch_code: BranchCode; branch_name: string }
+  >
+): Promise<BookPageReservationSummary[]> {
+  try {
+    const supabase = supabaseClient ?? createAdminClient();
+    const [resvRes, branchMap] = await Promise.all([
+      supabase
+        .from("book_page_reservations")
+        .select("page_no, branch_id, claimed_by_name, claimed_at")
+        .eq("book_id", bookId)
+        .order("page_no", { ascending: true }),
+      existingBranchLookup
+        ? Promise.resolve(existingBranchLookup)
+        : fetchBranchLookup(supabase),
+    ]);
+
+    if (resvRes.error) {
+      console.warn(
+        "Non-fatal warning loading book_page_reservations:",
+        resvRes.error.message
+      );
+      return [];
+    }
+
+    return (resvRes.data ?? []).map((row) => {
+      const branchMeta = branchMap.get(row.branch_id);
+      return {
+        page_no: row.page_no,
+        branch_id: row.branch_id,
+        branch_code: branchMeta?.branch_code ?? "GENSAN",
+        branch_name: branchMeta?.branch_name ?? "Branch Office",
+        claimed_by_name: row.claimed_by_name ?? null,
+        claimed_at: row.claimed_at,
+        is_own_branch: Boolean(
+          currentBranchId && row.branch_id === currentBranchId
+        ),
+      };
+    });
+  } catch (err) {
+    console.warn("Non-fatal warning loading book_page_reservations:", err);
+    return [];
+  }
+}
+
 export async function getUsedEntryNumbersForBook(
-  branchId: string,
   bookId: string,
   currentLockToken?: string | null,
-  branchUserId?: string | null
+  branchUserId?: string | null,
+  currentBranchId?: string | null
 ): Promise<{
   usedEntryNumbers: number[];
   disabledRanges: DisabledRangeSummary[];
+  pageReservations: BookPageReservationSummary[];
   nextAvailableEntryNumber: number | null;
   isBookFull: boolean;
 }> {
   const supabase = createAdminClient();
   const nowIso = new Date().toISOString();
 
-  const [entriesRes, locksRes, disabledRanges] = await Promise.all([
-    supabase
-      .from("notarial_entries")
-      .select("entry_number")
-      .eq("branch_id", branchId)
-      .eq("book_id", bookId)
-      .order("entry_number", { ascending: true }),
-    supabase
-      .from("entry_number_locks")
-      .select("entry_number, locked_by_user_id, lock_session_token")
-      .eq("book_id", bookId)
-      .gt("expires_at", nowIso),
-    fetchDisabledRangesForBook(bookId, supabase),
-  ]);
+  const [entriesRes, locksRes, disabledRanges, pageReservations] =
+    await Promise.all([
+      supabase
+        .from("notarial_entries")
+        .select("entry_number")
+        .eq("book_id", bookId)
+        .order("entry_number", { ascending: true }),
+      supabase
+        .from("entry_number_locks")
+        .select("entry_number, locked_by_user_id, lock_session_token")
+        .eq("book_id", bookId)
+        .gt("expires_at", nowIso),
+      fetchDisabledRangesForBook(bookId, supabase),
+      fetchBookPageReservations(bookId, currentBranchId ?? null, supabase),
+    ]);
 
   if (entriesRes.error) {
     throw new Error(entriesRes.error.message);
@@ -363,12 +581,14 @@ export async function getUsedEntryNumbersForBook(
   const isBookFull = computeNextAvailableEntryNumber(usedEntryNumbers) === null;
   const nextAvailableEntryNumber = computeNextAvailableEntryNumber(
     usedEntryNumbers,
-    [...blockedByOthers, ...blockedByRanges]
+    [...blockedByOthers, ...blockedByRanges],
+    currentBranchId ? pageReservations : undefined
   );
 
   return {
     usedEntryNumbers,
     disabledRanges,
+    pageReservations,
     nextAvailableEntryNumber,
     isBookFull,
   };
@@ -382,7 +602,8 @@ function summarizeIndexRows(
   }>,
   activeLocks: ActiveEntryLockRow[] = [],
   lockContext: LockOwnershipContext = {},
-  disabledRanges: DisabledRangeSummary[] = []
+  disabledRanges: DisabledRangeSummary[] = [],
+  pageReservations?: BookPageReservationSummary[]
 ) {
   const usedEntryNumbers: number[] = [];
   const pageSet = new Set<number>();
@@ -418,7 +639,8 @@ function summarizeIndexRows(
   const isBookFull = computeNextAvailableEntryNumber(usedEntryNumbers) === null;
   const nextAvailableEntryNumber = computeNextAvailableEntryNumber(
     usedEntryNumbers,
-    [...blockedByOthers, ...blockedByRanges]
+    [...blockedByOthers, ...blockedByRanges],
+    pageReservations
   );
 
   const latestPageNo =
@@ -455,7 +677,7 @@ export async function fetchBranchRegisterSnapshot(
     currentLockToken,
     branchUserId: valid.branch_user_id ?? null,
   };
-  const book = await getActiveBranchBook(valid.branch.id);
+  const book = await getSharedActiveBook();
 
   if (!book) {
     return {
@@ -475,6 +697,7 @@ export async function fetchBranchRegisterSnapshot(
       usedEntryNumbers: [],
       lockedEntries: [],
       disabledRanges: [],
+      pageReservations: [],
       availablePageNumbers: [],
       counts: { total: 0, approved: 0, for_review: 0, flagged: 0 },
       nextAvailableEntryNumber: 1,
@@ -488,10 +711,11 @@ export async function fetchBranchRegisterSnapshot(
   const supabase = createAdminClient();
   const nowIso = new Date().toISOString();
 
+  const branchLookupPromise = fetchBranchLookup(supabase);
+
   const indexPromise = supabase
     .from("notarial_entries")
     .select("entry_number, page_no, review_status")
-    .eq("branch_id", valid.branch.id)
     .eq("book_id", book.id);
 
   const locksPromise = supabase
@@ -503,6 +727,11 @@ export async function fetchBranchRegisterSnapshot(
     .gt("expires_at", nowIso);
 
   const disabledRangesPromise = fetchDisabledRangesForBook(book.id, supabase);
+  const pageReservationsPromise = supabase
+    .from("book_page_reservations")
+    .select("page_no, branch_id, claimed_by_name, claimed_at")
+    .eq("book_id", book.id)
+    .order("page_no", { ascending: true });
 
   let rawEntriesData: Record<string, unknown>[] = [];
   let indexRowsData: Array<{
@@ -512,23 +741,36 @@ export async function fetchBranchRegisterSnapshot(
   }> = [];
   let lockRowsData: ActiveEntryLockRow[] = [];
   let disabledRangesData: DisabledRangeSummary[] = [];
+  let pageReservationRowsData: Array<{
+    page_no: number;
+    branch_id: string;
+    claimed_by_name: string | null;
+    claimed_at: string;
+  }> = [];
+  let branchLookup = new Map<
+    string,
+    { branch_code: BranchCode; branch_name: string }
+  >();
   let loadedPageNo: number | null = null;
   let hasAttachmentsField = true;
 
   if (scope === "book") {
     hasAttachmentsField = false;
-    const [indexRes, locksRes, disabledRes, bookEntriesRes] = await Promise.all([
-      indexPromise,
-      locksPromise,
-      disabledRangesPromise,
-      supabase
-        .from("notarial_entries")
-        .select(TABLE_ENTRY_SELECT)
-        .eq("branch_id", valid.branch.id)
-        .eq("book_id", book.id)
-        .order("entry_number", { ascending: false }),
-    ]);
+    const [branchMap, indexRes, locksRes, disabledRes, resvRes, bookEntriesRes] =
+      await Promise.all([
+        branchLookupPromise,
+        indexPromise,
+        locksPromise,
+        disabledRangesPromise,
+        pageReservationsPromise,
+        supabase
+          .from("notarial_entries")
+          .select(TABLE_ENTRY_SELECT)
+          .eq("book_id", book.id)
+          .order("entry_number", { ascending: false }),
+      ]);
 
+    branchLookup = branchMap;
     if (indexRes.error) throw new Error(indexRes.error.message);
     if (bookEntriesRes.error) throw new Error(bookEntriesRes.error.message);
     if (locksRes.error) {
@@ -539,6 +781,14 @@ export async function fetchBranchRegisterSnapshot(
     } else {
       lockRowsData = locksRes.data ?? [];
     }
+    if (resvRes.error) {
+      console.warn(
+        "Non-fatal warning loading book_page_reservations:",
+        resvRes.error.message
+      );
+    } else {
+      pageReservationRowsData = resvRes.data ?? [];
+    }
     disabledRangesData = disabledRes;
     indexRowsData = indexRes.data ?? [];
     rawEntriesData = (bookEntriesRes.data ?? []) as Record<string, unknown>[];
@@ -548,19 +798,22 @@ export async function fetchBranchRegisterSnapshot(
     options.page >= MIN_PAGE_NO
   ) {
     loadedPageNo = Math.min(MAX_PAGE_NO, Math.max(MIN_PAGE_NO, options.page));
-    const [indexRes, locksRes, disabledRes, pageEntriesRes] = await Promise.all([
-      indexPromise,
-      locksPromise,
-      disabledRangesPromise,
-      supabase
-        .from("notarial_entries")
-        .select(FULL_ENTRY_SELECT)
-        .eq("branch_id", valid.branch.id)
-        .eq("book_id", book.id)
-        .eq("page_no", loadedPageNo)
-        .order("entry_number", { ascending: false }),
-    ]);
+    const [branchMap, indexRes, locksRes, disabledRes, resvRes, pageEntriesRes] =
+      await Promise.all([
+        branchLookupPromise,
+        indexPromise,
+        locksPromise,
+        disabledRangesPromise,
+        pageReservationsPromise,
+        supabase
+          .from("notarial_entries")
+          .select(FULL_ENTRY_SELECT)
+          .eq("book_id", book.id)
+          .eq("page_no", loadedPageNo)
+          .order("entry_number", { ascending: false }),
+      ]);
 
+    branchLookup = branchMap;
     if (indexRes.error) throw new Error(indexRes.error.message);
     if (pageEntriesRes.error) throw new Error(pageEntriesRes.error.message);
     if (locksRes.error) {
@@ -571,15 +824,27 @@ export async function fetchBranchRegisterSnapshot(
     } else {
       lockRowsData = locksRes.data ?? [];
     }
+    if (resvRes.error) {
+      console.warn(
+        "Non-fatal warning loading book_page_reservations:",
+        resvRes.error.message
+      );
+    } else {
+      pageReservationRowsData = resvRes.data ?? [];
+    }
     disabledRangesData = disabledRes;
     indexRowsData = indexRes.data ?? [];
     rawEntriesData = (pageEntriesRes.data ?? []) as Record<string, unknown>[];
   } else {
-    const [indexRes, locksRes, disabledRes] = await Promise.all([
-      indexPromise,
-      locksPromise,
-      disabledRangesPromise,
-    ]);
+    const [branchMap, indexRes, locksRes, disabledRes, resvRes] =
+      await Promise.all([
+        branchLookupPromise,
+        indexPromise,
+        locksPromise,
+        disabledRangesPromise,
+        pageReservationsPromise,
+      ]);
+    branchLookup = branchMap;
     if (indexRes.error) throw new Error(indexRes.error.message);
     if (locksRes.error) {
       console.warn(
@@ -588,6 +853,14 @@ export async function fetchBranchRegisterSnapshot(
       );
     } else {
       lockRowsData = locksRes.data ?? [];
+    }
+    if (resvRes.error) {
+      console.warn(
+        "Non-fatal warning loading book_page_reservations:",
+        resvRes.error.message
+      );
+    } else {
+      pageReservationRowsData = resvRes.data ?? [];
     }
     disabledRangesData = disabledRes;
     indexRowsData = indexRes.data ?? [];
@@ -603,7 +876,6 @@ export async function fetchBranchRegisterSnapshot(
       const pageEntriesRes = await supabase
         .from("notarial_entries")
         .select(FULL_ENTRY_SELECT)
-        .eq("branch_id", valid.branch.id)
         .eq("book_id", book.id)
         .eq("page_no", loadedPageNo)
         .order("entry_number", { ascending: false });
@@ -613,16 +885,32 @@ export async function fetchBranchRegisterSnapshot(
     }
   }
 
+  const pageReservations: BookPageReservationSummary[] =
+    pageReservationRowsData.map((row) => {
+      const branchMeta = branchLookup.get(row.branch_id);
+      return {
+        page_no: row.page_no,
+        branch_id: row.branch_id,
+        branch_code: branchMeta?.branch_code ?? "GENSAN",
+        branch_name: branchMeta?.branch_name ?? "Branch Office",
+        claimed_by_name: row.claimed_by_name ?? null,
+        claimed_at: row.claimed_at,
+        is_own_branch: row.branch_id === valid.branch.id,
+      };
+    });
+
   const summary = summarizeIndexRows(
     indexRowsData,
     lockRowsData,
     lockContext,
-    disabledRangesData
+    disabledRangesData,
+    pageReservations
   );
   const entries = rawEntriesData.map((row) =>
     normalizeBranchEntry(
       row as Parameters<typeof normalizeBranchEntry>[0],
-      hasAttachmentsField
+      hasAttachmentsField,
+      branchLookup
     )
   );
 
@@ -643,6 +931,7 @@ export async function fetchBranchRegisterSnapshot(
     usedEntryNumbers: summary.usedEntryNumbers,
     lockedEntries: summary.lockedEntries,
     disabledRanges: summary.disabledRanges,
+    pageReservations,
     availablePageNumbers: summary.availablePageNumbers,
     counts: summary.counts,
     nextAvailableEntryNumber: summary.nextAvailableEntryNumber,
@@ -659,7 +948,7 @@ export async function fetchBranchPrintSnapshot(
 ): Promise<BranchPrintSnapshot> {
   const displayName = getBranchDisplayName(valid.branch);
   const isDev = Boolean(valid.is_dev || valid.branch.is_dev);
-  const book = await getActiveBranchBook(valid.branch.id);
+  const book = await getSharedActiveBook();
 
   if (!book) {
     return {
@@ -689,10 +978,11 @@ export async function fetchBranchPrintSnapshot(
       ? Math.min(MAX_PAGE_NO, parsedRequested)
       : null;
 
+  const branchLookupPromise = fetchBranchLookup(supabase);
+
   const indexPromise = supabase
     .from("notarial_entries")
     .select("entry_number, page_no, review_status")
-    .eq("branch_id", valid.branch.id)
     .eq("book_id", book.id);
 
   let indexRowsData: Array<{
@@ -701,41 +991,53 @@ export async function fetchBranchPrintSnapshot(
     review_status: string | null;
   }> = [];
   let rawEntriesData: Record<string, unknown>[] = [];
+  let branchLookup = new Map<
+    string,
+    { branch_code: BranchCode; branch_name: string }
+  >();
   let initialSelectedPage = String(MIN_PAGE_NO);
 
   if (isAllPages) {
     initialSelectedPage = "all";
-    const [indexRes, allEntriesRes] = await Promise.all([
+    const [branchMap, indexRes, allEntriesRes] = await Promise.all([
+      branchLookupPromise,
       indexPromise,
       supabase
         .from("notarial_entries")
         .select(TABLE_ENTRY_SELECT)
-        .eq("branch_id", valid.branch.id)
         .eq("book_id", book.id)
+        .order("page_no", { ascending: true })
         .order("entry_number", { ascending: true }),
     ]);
+    branchLookup = branchMap;
     if (indexRes.error) throw new Error(indexRes.error.message);
     if (allEntriesRes.error) throw new Error(allEntriesRes.error.message);
     indexRowsData = indexRes.data ?? [];
     rawEntriesData = (allEntriesRes.data ?? []) as Record<string, unknown>[];
   } else if (explicitPageNo !== null) {
     initialSelectedPage = String(explicitPageNo);
-    const [indexRes, pageEntriesRes] = await Promise.all([
+    const [branchMap, indexRes, pageEntriesRes] = await Promise.all([
+      branchLookupPromise,
       indexPromise,
       supabase
         .from("notarial_entries")
         .select(TABLE_ENTRY_SELECT)
-        .eq("branch_id", valid.branch.id)
         .eq("book_id", book.id)
         .eq("page_no", explicitPageNo)
+        .order("page_no", { ascending: true })
         .order("entry_number", { ascending: true }),
     ]);
+    branchLookup = branchMap;
     if (indexRes.error) throw new Error(indexRes.error.message);
     if (pageEntriesRes.error) throw new Error(pageEntriesRes.error.message);
     indexRowsData = indexRes.data ?? [];
     rawEntriesData = (pageEntriesRes.data ?? []) as Record<string, unknown>[];
   } else {
-    const indexRes = await indexPromise;
+    const [branchMap, indexRes] = await Promise.all([
+      branchLookupPromise,
+      indexPromise,
+    ]);
+    branchLookup = branchMap;
     if (indexRes.error) throw new Error(indexRes.error.message);
     indexRowsData = indexRes.data ?? [];
     const summary = summarizeIndexRows(indexRowsData);
@@ -745,9 +1047,9 @@ export async function fetchBranchPrintSnapshot(
       const pageEntriesRes = await supabase
         .from("notarial_entries")
         .select(TABLE_ENTRY_SELECT)
-        .eq("branch_id", valid.branch.id)
         .eq("book_id", book.id)
         .eq("page_no", summary.latestPageNo)
+        .order("page_no", { ascending: true })
         .order("entry_number", { ascending: true });
       if (pageEntriesRes.error) throw new Error(pageEntriesRes.error.message);
       rawEntriesData = (pageEntriesRes.data ?? []) as Record<string, unknown>[];
@@ -763,7 +1065,8 @@ export async function fetchBranchPrintSnapshot(
   const entries = rawEntriesData.map((row) =>
     normalizeBranchEntry(
       row as Parameters<typeof normalizeBranchEntry>[0],
-      false
+      false,
+      branchLookup
     )
   );
 

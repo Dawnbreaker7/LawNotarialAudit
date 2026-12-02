@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { canAccessBranchPortal, getValidSession } from "@/lib/auth/session";
+import { getSharedActiveBook } from "@/lib/branch/register";
 import type { EntryAttachment } from "@/types/database";
 
 export const preferredRegion = "sin1";
@@ -27,17 +28,25 @@ export async function GET(
     }
 
     const supabase = createAdminClient();
-    const { data, error } = await supabase
-      .from("notarial_entries")
-      .select("id, attachments, review_status, reviewed_at, review_notes")
-      .eq("id", id)
-      .eq("branch_id", valid.branch.id)
-      .maybeSingle();
+    const [entryRes, sharedBook] = await Promise.all([
+      supabase
+        .from("notarial_entries")
+        .select(
+          "id, book_id, branch_id, attachments, review_status, reviewed_at, review_notes"
+        )
+        .eq("id", id)
+        .maybeSingle(),
+      getSharedActiveBook(supabase),
+    ]);
 
-    if (error) {
-      throw new Error(error.message);
+    if (entryRes.error) {
+      throw new Error(entryRes.error.message);
     }
-    if (!data) {
+    const data = entryRes.data;
+    if (
+      !data ||
+      (data.branch_id !== valid.branch.id && data.book_id !== sharedBook?.id)
+    ) {
       return NextResponse.json({ error: "Entry not found." }, { status: 404 });
     }
 

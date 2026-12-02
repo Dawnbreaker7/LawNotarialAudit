@@ -27,8 +27,15 @@ const VALID_AUDIT_ACTIONS = new Set<string>([
   "DEVICE_REVOKED",
   "BOOK_CREATED",
   "BOOK_UPDATED",
+  "BOOK_DELETED",
+  "BOOK_PAGE_CLAIMED",
+  "BOOK_PAGE_RELEASED",
+  "BOOK_RANGE_DISABLED",
+  "BOOK_RANGE_ENABLED",
+  "BOOK_RANGE_DELETED",
   "BRANCH_UPDATED",
   "STAFF_ACCOUNT_CREATED",
+  "STAFF_ACCOUNT_UPDATED",
   "STAFF_ACCESS_REVOKED",
   "STAFF_ACCESS_RESTORED",
   "STAFF_PASSWORD_RESET",
@@ -222,25 +229,17 @@ export async function queryOwnerAuditData(
   const supabase = createAdminClient();
   const scopedBranchId = filters.scopedBranchId?.trim() || null;
 
-  let branchesQuery = supabase
+  const branchesQuery = supabase
     .from("branches")
     .select("id, branch_code, branch_name, role, is_dev")
     .eq("is_dev", false)
     .in("branch_code", ["GENSAN", "MALUNGON"]);
 
-  if (scopedBranchId) {
-    branchesQuery = branchesQuery.eq("id", scopedBranchId);
-  }
-
-  let booksQuery = supabase
+  const booksQuery = supabase
     .from("notarial_books")
     .select(OWNER_AUDIT_BOOK_SELECT)
     .order("series_year", { ascending: false })
     .order("book_no", { ascending: false });
-
-  if (scopedBranchId) {
-    booksQuery = booksQuery.eq("branch_id", scopedBranchId);
-  }
 
   const [branchesRes, booksRes, sessionsRes, devicesRes] = await Promise.all([
     branchesQuery,
@@ -254,6 +253,10 @@ export async function queryOwnerAuditData(
   if (sessionsRes.error) throw new Error(sessionsRes.error.message);
   if (devicesRes.error) throw new Error(devicesRes.error.message);
 
+  const allOperatingBranchById = new Map<
+    string,
+    { code: OperatingBranchCode; name: string }
+  >();
   const branchById = new Map<
     string,
     { code: OperatingBranchCode; name: string }
@@ -264,11 +267,15 @@ export async function queryOwnerAuditData(
     if (b.is_dev) continue;
     if (b.branch_code === "GENSAN" || b.branch_code === "MALUNGON") {
       const code = b.branch_code as OperatingBranchCode;
-      branchById.set(b.id, {
+      const info = {
         code,
         name: getBranchDisplayName(b),
-      });
-      branchIdByCode.set(code, b.id);
+      };
+      allOperatingBranchById.set(b.id, info);
+      if (!scopedBranchId || b.id === scopedBranchId) {
+        branchById.set(b.id, info);
+        branchIdByCode.set(code, b.id);
+      }
     }
   }
 
@@ -290,13 +297,15 @@ export async function queryOwnerAuditData(
   const books: AuditBookOption[] = [];
   for (const bk of booksRes.data ?? []) {
     bookById.set(bk.id, bk);
-    const branchInfo = branchById.get(bk.branch_id);
+    const branchInfo = allOperatingBranchById.get(bk.branch_id);
     if (branchInfo) {
       books.push({
         id: bk.id,
         branch_id: bk.branch_id,
         branch_code: branchInfo.code,
-        branch_name: branchInfo.name,
+        branch_name: bk.is_active
+          ? "Shared (GenSan & Malungon)"
+          : branchInfo.name,
         book_no: bk.book_no,
         series_year: bk.series_year,
         notary_name: bk.notary_name,
@@ -652,12 +661,12 @@ export async function queryOwnerDashboardData(options?: {
   const supabase = createAdminClient();
   const scopedBranchId = options?.scopedBranchId?.trim() || null;
 
-  let branchesQuery = supabase
+  const branchesQuery = supabase
     .from("branches")
     .select("id, branch_code, branch_name, role, is_dev")
     .eq("is_dev", false)
     .in("branch_code", ["GENSAN", "MALUNGON"]);
-  let activeBooksQuery = supabase
+  const activeBooksQuery = supabase
     .from("notarial_books")
     .select(OWNER_AUDIT_BOOK_SELECT)
     .eq("is_active", true)
@@ -686,8 +695,6 @@ export async function queryOwnerDashboardData(options?: {
     .select("id", { count: "exact", head: true });
 
   if (scopedBranchId) {
-    branchesQuery = branchesQuery.eq("id", scopedBranchId);
-    activeBooksQuery = activeBooksQuery.eq("branch_id", scopedBranchId);
     kpiRowsQuery = kpiRowsQuery.eq("branch_id", scopedBranchId);
     recentEntriesQuery = recentEntriesQuery.eq("branch_id", scopedBranchId);
     recentLogsQuery = recentLogsQuery
@@ -726,6 +733,10 @@ export async function queryOwnerDashboardData(options?: {
   if (sessionsRes.error) throw new Error(sessionsRes.error.message);
   if (devicesRes.error) throw new Error(devicesRes.error.message);
 
+  const allOperatingBranchById = new Map<
+    string,
+    { code: OperatingBranchCode; name: string }
+  >();
   const operatingBranchById = new Map<
     string,
     { code: OperatingBranchCode; name: string }
@@ -733,10 +744,14 @@ export async function queryOwnerDashboardData(options?: {
   for (const b of branchesRes.data ?? []) {
     if (b.is_dev) continue;
     if (b.branch_code === "GENSAN" || b.branch_code === "MALUNGON") {
-      operatingBranchById.set(b.id, {
+      const info = {
         code: b.branch_code as OperatingBranchCode,
         name: getBranchDisplayName(b),
-      });
+      };
+      allOperatingBranchById.set(b.id, info);
+      if (!scopedBranchId || b.id === scopedBranchId) {
+        operatingBranchById.set(b.id, info);
+      }
     }
   }
 
@@ -751,7 +766,7 @@ export async function queryOwnerDashboardData(options?: {
       series_year: bk.series_year,
       notary_name: bk.notary_name,
     });
-    const branchInfo = operatingBranchById.get(bk.branch_id);
+    const branchInfo = allOperatingBranchById.get(bk.branch_id);
     if (branchInfo) {
       activeBooks.push({
         id: bk.id,

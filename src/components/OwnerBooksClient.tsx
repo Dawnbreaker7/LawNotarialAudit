@@ -24,11 +24,12 @@ import {
   isCacheStale,
   setCached,
 } from "@/lib/client/tabCache";
-import type { OwnerBookRow, OwnerBranchSummary } from "@/lib/owner/books";
 import type {
-  BookDisabledRange,
-  OperatingBranchCode,
-} from "@/types/database";
+  OwnerBookPageReservation,
+  OwnerBookRow,
+  OwnerBranchSummary,
+} from "@/lib/owner/books";
+import type { BookDisabledRange } from "@/types/database";
 
 interface BooksApiPayload {
   branches: OwnerBranchSummary[];
@@ -52,7 +53,6 @@ interface EditBookState {
 }
 
 interface NewBookFormState {
-  branch_code: OperatingBranchCode;
   notary_name: string;
   jurisdiction: string;
   appointment_date: string;
@@ -98,13 +98,13 @@ export default function OwnerBooksClient({
     }
     return getCached<BooksApiPayload>(TAB_CACHE_KEYS.books);
   });
-  const branches = snapshot?.branches ?? [];
   const books = snapshot?.books ?? [];
   const [editModal, setEditModal] = useState<EditBookState | null>(null);
-  const [createModalBranch, setCreateModalBranch] =
-    useState<OperatingBranchCode | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [confirmDeleteBookId, setConfirmDeleteBookId] = useState<string | null>(
+    null
+  );
   const [newForm, setNewForm] = useState<NewBookFormState>({
-    branch_code: "GENSAN",
     notary_name: "Atty. Venchito M. Bangayan",
     jurisdiction: "General Santos City, Philippines",
     appointment_date: "",
@@ -164,31 +164,21 @@ export default function OwnerBooksClient({
     setSnapshot(fresh);
   }
 
-  function openCreateModal(branchCode: OperatingBranchCode) {
-    const existingForBranch = books.filter((b) => b.branch_code === branchCode);
-    const maxBookNo = existingForBranch.reduce(
-      (max, b) => Math.max(max, b.book_no),
-      0
-    );
-    const defaultJurisdiction =
-      branchCode === "GENSAN"
-        ? "General Santos City, Philippines"
-        : "Malungon, Sarangani, Philippines";
+  function openCreateModal() {
+    const maxBookNo = books.reduce((max, b) => Math.max(max, b.book_no), 0);
 
     setErrorMsg(null);
     setNewForm({
-      branch_code: branchCode,
-      notary_name:
-        existingForBranch[0]?.notary_name ?? "Atty. Venchito M. Bangayan",
+      notary_name: books[0]?.notary_name ?? "Atty. Venchito M. Bangayan",
       jurisdiction:
-        existingForBranch[0]?.jurisdiction ?? defaultJurisdiction,
-      appointment_date: existingForBranch[0]?.appointment_date ?? "",
-      commission_expiry: existingForBranch[0]?.commission_expiry ?? "",
+        books[0]?.jurisdiction ?? "General Santos City, Philippines",
+      appointment_date: books[0]?.appointment_date ?? "",
+      commission_expiry: books[0]?.commission_expiry ?? "",
       book_no: String(maxBookNo + 1),
       series_year: String(new Date().getFullYear()),
       is_active: true,
     });
-    setCreateModalBranch(branchCode);
+    setCreateModalOpen(true);
   }
 
   async function handleCreateBook(e: FormEvent) {
@@ -202,7 +192,6 @@ export default function OwnerBooksClient({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          branch_code: newForm.branch_code,
           notary_name: newForm.notary_name.trim(),
           jurisdiction: newForm.jurisdiction.trim(),
           appointment_date: newForm.appointment_date || null,
@@ -218,12 +207,12 @@ export default function OwnerBooksClient({
         return;
       }
 
-      setCreateModalBranch(null);
+      setCreateModalOpen(false);
       await refreshBooks();
       invalidateCache(TAB_CACHE_KEYS.dashboard);
       invalidateCache(TAB_CACHE_KEYS.auditPrefix);
       setSuccessMsg(
-        `Created Book ${newForm.book_no} (Series of ${newForm.series_year}) for ${newForm.branch_code === "GENSAN" ? "GenSan Branch" : "Malungon Branch"}.`
+        `Created shared Book ${newForm.book_no} (Series of ${newForm.series_year}) for GenSan & Malungon.`
       );
     } catch {
       setErrorMsg("Network error while creating book.");
@@ -288,25 +277,82 @@ export default function OwnerBooksClient({
         setErrorMsg(data.error ?? "Failed to activate book.");
         return;
       }
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const nextBooks = prev.books.map((item) =>
-          item.branch_code === book.branch_code
-            ? { ...item, is_active: item.id === book.id }
-            : item
-        );
-        return setCached(TAB_CACHE_KEYS.books, {
-          branches: prev.branches,
-          books: nextBooks,
-        });
-      });
+      await refreshBooks();
       invalidateCache(TAB_CACHE_KEYS.dashboard);
       invalidateCache(TAB_CACHE_KEYS.auditPrefix);
       setSuccessMsg(
-        `Book ${book.book_no} (Series of ${book.series_year}) is now active for ${book.branch_name}.`
+        `Book ${book.book_no} (Series of ${book.series_year}) is now the active shared book for GenSan & Malungon.`
       );
     } catch {
       setErrorMsg("Network error while activating book.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteBook(book: OwnerBookRow) {
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch(
+        `/api/owner/books?id=${encodeURIComponent(book.id)}`,
+        {
+          method: "DELETE",
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        deleted?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.deleted) {
+        setErrorMsg(data.error ?? "Failed to delete book.");
+        return;
+      }
+      setConfirmDeleteBookId(null);
+      await refreshBooks();
+      invalidateCache(TAB_CACHE_KEYS.dashboard);
+      invalidateCache(TAB_CACHE_KEYS.auditPrefix);
+      setSuccessMsg(
+        `Deleted empty Book ${book.book_no} (Series of ${book.series_year}).`
+      );
+    } catch {
+      setErrorMsg("Network error while deleting book.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReleaseEmptyPage(
+    book: OwnerBookRow,
+    reservation: OwnerBookPageReservation
+  ) {
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch("/api/branch/pages/claim", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bookId: book.id,
+          pageNo: reservation.page_no,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        released?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.released) {
+        setErrorMsg(data.error ?? "Failed to release empty page.");
+        return;
+      }
+      await refreshBooks();
+      setSuccessMsg(
+        `Released empty Page ${reservation.page_no} on Book ${book.book_no} (was reserved by ${reservation.branch_name}).`
+      );
+    } catch {
+      setErrorMsg("Network error while releasing reserved page.");
     } finally {
       setBusy(false);
     }
@@ -537,135 +583,251 @@ export default function OwnerBooksClient({
       )}
 
       <div className="grid gap-6">
-        {branches.map((branch) => {
-          const branchBooks = books.filter(
-            (bk) => bk.branch_code === branch.branch_code
-          );
+        <section className="overflow-hidden rounded-xl border border-[#DFD7C8] bg-white shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EAE3D5] bg-[#FAF7F1] px-6 py-4">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <BookOpen className="h-5 w-5 text-[#9A722C]" />
+              <h2 className="font-serif text-lg font-bold text-[#1B2A4A]">
+                Unified Notarial Books (Shared: GenSan &amp; Malungon)
+              </h2>
+              <span className="rounded-full border border-[#B48A3E]/50 bg-[#1B2A4A] px-2.5 py-0.5 text-xs font-semibold text-[#F4DDA8]">
+                Shared: GenSan &amp; Malungon
+              </span>
+            </div>
 
-          return (
-            <section
-              key={branch.id}
-              className="overflow-hidden rounded-xl border border-[#DFD7C8] bg-white shadow-xs"
+            <button
+              type="button"
+              onClick={() => openCreateModal()}
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#121D36] sm:w-auto"
             >
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EAE3D5] bg-[#FAF7F1] px-6 py-4">
-                <div className="flex items-center gap-2.5">
-                  <BookOpen className="h-5 w-5 text-[#9A722C]" />
-                  <h2 className="font-serif text-lg font-bold text-[#1B2A4A]">
-                    {branch.branch_name}
-                  </h2>
-                  <span className="rounded border border-[#DFD7C8] bg-white px-2 py-0.5 font-mono text-xs text-[#1B2A4A]">
-                    {branch.branch_code}
-                  </span>
-                </div>
+              <Plus className="h-4 w-4 text-[#DFBE78]" />
+              New Shared Book
+            </button>
+          </div>
 
-                <button
-                  type="button"
-                  onClick={() => openCreateModal(branch.branch_code)}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#1B2A4A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#121D36] sm:w-auto"
-                >
-                  <Plus className="h-4 w-4 text-[#DFBE78]" />
-                  New Book for {branch.branch_name}
-                </button>
-              </div>
+          <div className="divide-y divide-slate-100">
+            {books.length === 0 ? (
+              <p className="px-6 py-8 text-sm text-slate-500">
+                No notarial books created yet.
+              </p>
+            ) : (
+              books.map((book) => {
+                const rangeDraft = getRangeDraft(book.id);
+                const disabledRanges = book.disabled_ranges ?? [];
+                const pageReservations = book.page_reservations ?? [];
+                const gensanReservedPages = pageReservations.filter(
+                  (r) => r.branch_code === "GENSAN"
+                ).length;
+                const malungonReservedPages = pageReservations.filter(
+                  (r) => r.branch_code === "MALUNGON"
+                ).length;
+                const canDeleteBook = !book.is_active && book.entry_count === 0;
 
-              <div className="divide-y divide-slate-100">
-                {branchBooks.length === 0 ? (
-                  <p className="px-6 py-8 text-sm text-slate-500">
-                    No books created yet for {branch.branch_name}.
-                  </p>
-                ) : (
-                  branchBooks.map((book) => {
-                    const rangeDraft = getRangeDraft(book.id);
-                    const disabledRanges = book.disabled_ranges ?? [];
+                return (
+                  <div key={book.id} className="space-y-4 px-6 py-5">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-base font-bold tabular-nums text-[#1B2A4A]">
+                            Book No. {book.book_no} &bull; Series of{" "}
+                            {book.series_year}
+                          </span>
+                          {book.is_active ? (
+                            <span className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
+                              Active Book
+                            </span>
+                          ) : (
+                            <span className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                              Archived / Inactive
+                            </span>
+                          )}
+                          <span className="rounded-full border border-[#B48A3E]/50 bg-[#1B2A4A] px-2.5 py-0.5 text-xs font-semibold text-[#F4DDA8]">
+                            Shared: GenSan &amp; Malungon
+                          </span>
+                          <span className="rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 font-mono text-xs tabular-nums text-slate-700">
+                            {book.entry_count} / 525 entries (Pages 2&ndash;106)
+                          </span>
+                          <span className="rounded-full border border-[#DFD7C8] bg-white px-2.5 py-0.5 font-mono text-xs tabular-nums text-slate-600">
+                            GenSan: {book.gensan_entry_count ?? 0} &bull;
+                            Malungon: {book.malungon_entry_count ?? 0}
+                          </span>
+                          {book.entry_count >= 525 && (
+                            <span className="rounded-full border border-red-300 bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
+                              Full (525/525)
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1.5 h-2 w-full max-w-xs overflow-hidden rounded-full bg-[#EAE3D5]">
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              book.entry_count >= 525
+                                ? "bg-[#991B1B]"
+                                : "bg-[#1B2A4A]"
+                            }`}
+                            style={{
+                              width: `${Math.min(100, Math.round((book.entry_count / 525) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                        <div className="text-sm text-slate-700">
+                          <strong>Notary Public:</strong> {book.notary_name}{" "}
+                          &bull; <strong>Jurisdiction:</strong>{" "}
+                          {book.jurisdiction}
+                        </div>
+                        <div className="font-mono text-xs tabular-nums text-slate-600">
+                          Appointment: {formatDate(book.appointment_date)}{" "}
+                          &bull; Commission Expiry:{" "}
+                          {formatDate(book.commission_expiry)}
+                        </div>
+                      </div>
 
-                    return (
-                      <div key={book.id} className="space-y-4 px-6 py-5">
-                        <div className="flex flex-wrap items-center justify-between gap-4">
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono text-base font-bold tabular-nums text-[#1B2A4A]">
-                                Book No. {book.book_no} &bull; Series of{" "}
-                                {book.series_year}
-                              </span>
-                              {book.is_active ? (
-                                <span className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
-                                  Active Book
-                                </span>
-                              ) : (
-                                <span className="rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                                  Archived / Inactive
-                                </span>
-                              )}
-                              <span className="rounded-full border border-[#DFD7C8] bg-[#FAF7F1] px-2.5 py-0.5 font-mono text-xs tabular-nums text-slate-700">
-                                {book.entry_count} / 525 entries (Pages
-                                2&ndash;106)
-                              </span>
-                              {book.entry_count >= 525 && (
-                                <span className="rounded-full border border-red-300 bg-[#FEF2F2] px-2.5 py-0.5 text-xs font-semibold text-[#7F1D1D]">
-                                  Full (525/525)
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-1.5 h-2 w-full max-w-xs overflow-hidden rounded-full bg-[#EAE3D5]">
-                              <div
-                                className={`h-full rounded-full transition-all ${
-                                  book.entry_count >= 525
-                                    ? "bg-[#991B1B]"
-                                    : "bg-[#1B2A4A]"
-                                }`}
-                                style={{
-                                  width: `${Math.min(100, Math.round((book.entry_count / 525) * 100))}%`,
-                                }}
-                              />
-                            </div>
-                            <div className="text-sm text-slate-700">
-                              <strong>Notary Public:</strong> {book.notary_name}{" "}
-                              &bull; <strong>Jurisdiction:</strong>{" "}
-                              {book.jurisdiction}
-                            </div>
-                            <div className="font-mono text-xs tabular-nums text-slate-600">
-                              Appointment: {formatDate(book.appointment_date)}{" "}
-                              &bull; Commission Expiry:{" "}
-                              {formatDate(book.commission_expiry)}
-                            </div>
-                          </div>
-
-                          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
-                            {!book.is_active && (
+                      <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+                        {!book.is_active && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleSetActive(book)}
+                            className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 sm:w-auto"
+                          >
+                            Set Active
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            setEditModal({
+                              book,
+                              notary_name: book.notary_name,
+                              jurisdiction: book.jurisdiction,
+                              appointment_date: book.appointment_date ?? "",
+                              commission_expiry: book.commission_expiry ?? "",
+                              book_no: String(book.book_no),
+                              series_year: String(book.series_year),
+                              is_active: book.is_active,
+                            })
+                          }
+                          className="inline-flex min-h-[44px] w-full items-center justify-center gap-1 rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 text-xs font-semibold text-[#1B2A4A] hover:bg-[#FAF7F1] sm:w-auto"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          Edit Details
+                        </button>
+                        {canDeleteBook &&
+                          (confirmDeleteBookId === book.id ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() => void handleSetActive(book)}
-                                className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 sm:w-auto"
+                                onClick={() => void handleDeleteBook(book)}
+                                className="inline-flex min-h-[44px] items-center justify-center gap-1 rounded-lg bg-red-700 px-3 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50"
                               >
-                                Set Active
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Confirm Delete
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteBookId(null)}
+                                className="min-h-[44px] rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-[#FAF7F1]"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() =>
-                                setEditModal({
-                                  book,
-                                  notary_name: book.notary_name,
-                                  jurisdiction: book.jurisdiction,
-                                  appointment_date: book.appointment_date ?? "",
-                                  commission_expiry:
-                                    book.commission_expiry ?? "",
-                                  book_no: String(book.book_no),
-                                  series_year: String(book.series_year),
-                                  is_active: book.is_active,
-                                })
-                              }
-                              className="inline-flex min-h-[44px] w-full items-center justify-center gap-1 rounded-lg border border-[#D8D0C0] bg-white px-3 py-2 text-xs font-semibold text-[#1B2A4A] hover:bg-[#FAF7F1] sm:w-auto"
+                              onClick={() => setConfirmDeleteBookId(book.id)}
+                              className="inline-flex min-h-[44px] w-full items-center justify-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50 sm:w-auto"
                             >
-                              <Pencil className="h-3.5 w-3.5" />
-                              Edit Details
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete Empty Book
                             </button>
-                          </div>
-                        </div>
+                          ))}
+                      </div>
+                    </div>
 
-                        {/* Book Section & Lapse Range Controls */}
+                    {/* Reserved Pages by Branch Summary */}
+                    <div className="rounded-xl border border-[#DFD7C8] bg-white p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-[#1B2A4A]">
+                            Reserved Pages by Branch
+                          </h3>
+                          <p className="text-xs text-slate-600">
+                            Each physical 5-entry page is reserved exclusively for
+                            one office. Empty claimed pages can be released back
+                            to the shared pool.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
+                          <span className="rounded-full border border-[#1B2A4A]/20 bg-[#1B2A4A]/5 px-2.5 py-0.5 font-semibold text-[#1B2A4A]">
+                            GenSan: {gensanReservedPages} pages
+                          </span>
+                          <span className="rounded-full border border-emerald-300/80 bg-emerald-50 px-2.5 py-0.5 font-semibold text-emerald-800">
+                            Malungon: {malungonReservedPages} pages
+                          </span>
+                        </div>
+                      </div>
+
+                      {pageReservations.length === 0 ? (
+                        <p className="mt-2.5 text-xs text-slate-500">
+                          No pages claimed yet on Book {book.book_no}.
+                        </p>
+                      ) : (
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {pageReservations.map((resv) => {
+                            const startEntry = (resv.page_no - 2) * 5 + 1;
+                            const endEntry = Math.min(525, startEntry + 4);
+                            const isEmpty = resv.entry_count === 0;
+                            const isGensan = resv.branch_code === "GENSAN";
+
+                            return (
+                              <div
+                                key={resv.id}
+                                className={`flex flex-wrap items-center gap-2 rounded-lg border px-3 py-1.5 text-xs ${
+                                  isGensan
+                                    ? "border-[#1B2A4A]/20 bg-[#FAF7F1]"
+                                    : "border-emerald-300/80 bg-emerald-50/50"
+                                }`}
+                              >
+                                <span className="font-mono font-bold tabular-nums text-[#1B2A4A]">
+                                  Page {resv.page_no} (#{startEntry}&ndash;#
+                                  {endEntry})
+                                </span>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                                    isGensan
+                                      ? "bg-[#1B2A4A] text-white"
+                                      : "bg-emerald-700 text-white"
+                                  }`}
+                                >
+                                  {isGensan ? "GenSan" : "Malungon"}
+                                </span>
+                                <span className="font-mono text-[11px] tabular-nums text-slate-600">
+                                  {resv.entry_count}/5 saved
+                                </span>
+                                {isEmpty && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void handleReleaseEmptyPage(book, resv)
+                                    }
+                                    className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-amber-300 bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-semibold text-[#78350F] transition hover:bg-amber-100 disabled:opacity-50"
+                                  >
+                                    <Unlock className="h-3 w-3" />
+                                    Release Empty Page
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Book Section & Lapse Range Controls */}
                         <div className="rounded-xl border border-[#DFD7C8] bg-[#FAF7F1]/80 p-4">
                           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                             <div>
@@ -843,12 +1005,10 @@ export default function OwnerBooksClient({
                 )}
               </div>
             </section>
-          );
-        })}
       </div>
 
       {/* Create Book Modal */}
-      {createModalBranch && (
+      {createModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 sm:p-4"
           role="dialog"
@@ -857,14 +1017,11 @@ export default function OwnerBooksClient({
           <div className="max-h-[90vh] w-[94vw] overflow-y-auto rounded-xl border border-[#DFD7C8] bg-white shadow-xl sm:max-w-lg">
             <div className="flex items-center justify-between border-b border-[#EAE3D5] bg-[#FAF7F1] px-5 py-4 sm:px-6">
               <h3 className="font-serif text-lg font-bold text-[#1B2A4A]">
-                New Notarial Book &mdash;{" "}
-                {createModalBranch === "GENSAN"
-                  ? "GenSan Branch"
-                  : "Malungon Branch"}
+                New Shared Notarial Book (GenSan &amp; Malungon)
               </h3>
               <button
                 type="button"
-                onClick={() => setCreateModalBranch(null)}
+                onClick={() => setCreateModalOpen(false)}
                 className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg p-1.5 text-slate-500 hover:bg-white"
               >
                 <X className="h-5 w-5" />
@@ -982,13 +1139,13 @@ export default function OwnerBooksClient({
                   }
                   className="h-4 w-4 rounded border-slate-300"
                 />
-                Set as the active book for this branch immediately
+                Set as the active shared book for GenSan &amp; Malungon immediately
               </label>
 
               <div className="flex flex-col-reverse gap-2 border-t border-[#EAE3D5] pt-4 sm:flex-row sm:justify-end sm:gap-3">
                 <button
                   type="button"
-                  onClick={() => setCreateModalBranch(null)}
+                  onClick={() => setCreateModalOpen(false)}
                   className="min-h-[44px] w-full rounded-lg border border-[#D8D0C0] px-4 py-2 text-sm font-medium text-[#1B2A4A] hover:bg-[#FAF7F1] sm:w-auto"
                 >
                   Cancel
@@ -1016,7 +1173,7 @@ export default function OwnerBooksClient({
           <div className="max-h-[90vh] w-[94vw] overflow-y-auto rounded-xl border border-[#DFD7C8] bg-white shadow-xl sm:max-w-lg">
             <div className="flex items-center justify-between border-b border-[#EAE3D5] bg-[#FAF7F1] px-5 py-4 sm:px-6">
               <h3 className="font-serif text-lg font-bold text-[#1B2A4A]">
-                Edit Book &mdash; {editModal.book.branch_name}
+                Edit Shared Book &mdash; Book No. {editModal.book.book_no}
               </h3>
               <button
                 type="button"
@@ -1138,7 +1295,7 @@ export default function OwnerBooksClient({
                   }
                   className="h-4 w-4 rounded border-slate-300"
                 />
-                Active Book for this branch
+                Active shared book (GenSan &amp; Malungon)
               </label>
 
               <div className="flex flex-col-reverse gap-2 border-t border-[#EAE3D5] pt-4 sm:flex-row sm:justify-end sm:gap-3">

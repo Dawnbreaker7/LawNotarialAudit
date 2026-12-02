@@ -62,8 +62,14 @@ export async function POST(request: Request) {
     }
 
     if (valid.role !== "owner") {
-      const branchPrefix = `${valid.branch.branch_code}/`;
-      if (!path.startsWith(branchPrefix)) {
+      const isSharedBranchEncoder =
+        valid.role === "branch" &&
+        (valid.branch.branch_code === "GENSAN" ||
+          valid.branch.branch_code === "MALUNGON");
+      const allowedPrefixes = isSharedBranchEncoder
+        ? ["GENSAN/", "MALUNGON/"]
+        : [`${valid.branch.branch_code}/`];
+      if (!allowedPrefixes.some((prefix) => path.startsWith(prefix))) {
         return NextResponse.json(
           { error: "Access denied to attachment from another branch." },
           { status: 403 }

@@ -7,9 +7,13 @@ import {
 } from "@/lib/auth/session";
 import {
   fetchActiveEntryLocksForBook,
+  fetchBookPageReservations,
   fetchDisabledRangesForBook,
   findDisabledRangeForEntry,
+  formatBranchLockHolderName,
   formatDisabledRangeErrorMessage,
+  getPageForEntry,
+  getSharedActiveBook,
   MAX_ENTRY_NUMBER,
 } from "@/lib/branch/register";
 
@@ -78,30 +82,26 @@ export async function POST(request: NextRequest) {
     }
 
     const supabase = createAdminClient();
-
-    // Verify book belongs to this authenticated branch.
-    const { data: bookRow, error: bookError } = await supabase
-      .from("notarial_books")
-      .select("id, branch_id")
-      .eq("id", bookId)
-      .eq("branch_id", valid.branch.id)
-      .maybeSingle();
-
-    if (bookError) {
-      throw new Error(bookError.message);
-    }
-    if (!bookRow) {
-      return NextResponse.json(
-        { error: "Notarial book not found for this branch." },
-        { status: 404 }
-      );
-    }
-
     const userId = valid.branch_user_id ?? null;
-    const userName =
-      valid.staff_name || getBranchDisplayName(valid.branch) || "Branch Staff";
+    const userName = formatBranchLockHolderName(valid);
 
     if (action === "release") {
+      const { data: bookRow, error: bookError } = await supabase
+        .from("notarial_books")
+        .select("id")
+        .eq("id", bookId)
+        .maybeSingle();
+
+      if (bookError) {
+        throw new Error(bookError.message);
+      }
+      if (!bookRow) {
+        return NextResponse.json(
+          { error: "Notarial book not found." },
+          { status: 404 }
+        );
+      }
+
       const { error: releaseError } = await supabase.rpc("release_entry_lock", {
         p_book_id: bookRow.id,
         p_entry_number: entryNumber,
@@ -116,12 +116,57 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ released: true });
     }
 
+    // Verify bookId matches the shared active book across branches.
+    const sharedBook = await getSharedActiveBook(supabase);
+    if (!sharedBook || sharedBook.id !== bookId) {
+      return NextResponse.json(
+        { error: "Shared active notarial book not found." },
+        { status: 404 }
+      );
+    }
+    const bookRow = sharedBook;
+
     const lockContext = {
       currentLockToken: lockToken,
       branchUserId: userId,
     };
+    const pageNo = getPageForEntry(entryNumber);
 
-    const disabledRanges = await fetchDisabledRangesForBook(bookRow.id, supabase);
+    const [disabledRanges, pageReservations, existingEntryRes] =
+      await Promise.all([
+        fetchDisabledRangesForBook(bookRow.id, supabase),
+        fetchBookPageReservations(bookRow.id, valid.branch.id, supabase),
+        supabase
+          .from("notarial_entries")
+          .select("id")
+          .eq("book_id", bookRow.id)
+          .eq("entry_number", entryNumber)
+          .maybeSingle(),
+      ]);
+
+    if (existingEntryRes.error) {
+      throw new Error(existingEntryRes.error.message);
+    }
+
+    if (existingEntryRes.data) {
+      const lockedEntries = await fetchActiveEntryLocksForBook(
+        bookRow.id,
+        lockContext,
+        supabase
+      );
+      return NextResponse.json(
+        {
+          acquired: false,
+          reason: "already_saved",
+          message: `Entry #${entryNumber} is already saved in Book ${sharedBook.book_no}.`,
+          lockedEntries,
+          disabledRanges,
+          pageReservations,
+        },
+        { status: 409 }
+      );
+    }
+
     const disabledMatch = findDisabledRangeForEntry(
       entryNumber,
       disabledRanges
@@ -140,6 +185,51 @@ export async function POST(request: NextRequest) {
           disabled_range: disabledMatch,
           disabledRanges,
           lockedEntries,
+          pageReservations,
+        },
+        { status: 423 }
+      );
+    }
+
+    const pageReservation = pageReservations.find(
+      (resv) => resv.page_no === pageNo
+    );
+    if (!pageReservation) {
+      const lockedEntries = await fetchActiveEntryLocksForBook(
+        bookRow.id,
+        lockContext,
+        supabase
+      );
+      return NextResponse.json(
+        {
+          acquired: false,
+          reason: "page_confirmation_required",
+          pageNo,
+          message: `Page ${pageNo} must be confirmed and reserved for ${getBranchDisplayName(valid.branch)} before locking Entry #${entryNumber}.`,
+          lockedEntries,
+          disabledRanges,
+          pageReservations,
+        },
+        { status: 423 }
+      );
+    }
+
+    if (!pageReservation.is_own_branch) {
+      const lockedEntries = await fetchActiveEntryLocksForBook(
+        bookRow.id,
+        lockContext,
+        supabase
+      );
+      return NextResponse.json(
+        {
+          acquired: false,
+          reason: "page_reserved_by_other_branch",
+          pageNo,
+          owner_branch_name: pageReservation.branch_name,
+          message: `Entry #${entryNumber} (Page ${pageNo}) is reserved exclusively for ${pageReservation.branch_name}.`,
+          lockedEntries,
+          disabledRanges,
+          pageReservations,
         },
         { status: 423 }
       );
@@ -180,15 +270,24 @@ export async function POST(request: NextRequest) {
     );
 
     if (!acquired) {
+      const reason =
+        typeof result?.reason === "string" && result.reason
+          ? result.reason
+          : "locked_by_other";
       return NextResponse.json(
         {
           acquired: false,
-          reason: result?.reason ?? "locked_by_other",
+          reason,
+          pageNo,
           locked_by_name: lockedByName,
           expires_at: expiresAt,
-          message: `Entry #${entryNumber} is currently being used by ${lockedByName}.`,
+          message:
+            reason === "page_reserved_by_other_branch"
+              ? `Entry #${entryNumber} (Page ${pageNo}) is reserved exclusively for another branch.`
+              : `Entry #${entryNumber} is currently being used by ${lockedByName}.`,
           lockedEntries,
           disabledRanges,
+          pageReservations,
         },
         { status: 423 }
       );
@@ -200,6 +299,7 @@ export async function POST(request: NextRequest) {
       expires_at: expiresAt,
       lockedEntries,
       disabledRanges,
+      pageReservations,
     });
   } catch (err) {
     console.error("POST /api/branch/entries/lock failed:", err);

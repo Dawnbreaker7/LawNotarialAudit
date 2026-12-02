@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getBranchDisplayName } from "@/lib/auth/session";
 import { requireApprovedOwnerApi } from "@/lib/owner/auth";
 import { fetchOwnerBooksSnapshot } from "@/lib/owner/books";
 
@@ -34,17 +33,6 @@ export async function POST(request: NextRequest) {
     if (!body) {
       return NextResponse.json(
         { error: "Invalid request payload." },
-        { status: 400 }
-      );
-    }
-
-    const branchCode =
-      typeof body.branch_code === "string"
-        ? body.branch_code.trim().toUpperCase()
-        : "";
-    if (branchCode !== "GENSAN" && branchCode !== "MALUNGON") {
-      return NextResponse.json(
-        { error: "Branch code must be GENSAN or MALUNGON." },
         { status: 400 }
       );
     }
@@ -85,27 +73,34 @@ export async function POST(request: NextRequest) {
     }
 
     const supabase = createAdminClient();
-    const { data: branch, error: branchErr } = await supabase
+    const { data: operatingBranches, error: branchErr } = await supabase
       .from("branches")
       .select("id, branch_code, branch_name")
-      .eq("branch_code", branchCode)
-      .single();
+      .in("branch_code", ["GENSAN", "MALUNGON"]);
 
-    if (branchErr || !branch) {
-      return NextResponse.json({ error: "Branch not found." }, { status: 404 });
+    const primaryBranch =
+      operatingBranches?.find((b) => b.branch_code === "GENSAN") ??
+      operatingBranches?.[0] ??
+      null;
+
+    if (branchErr || !primaryBranch) {
+      return NextResponse.json(
+        { error: "Primary branch not found." },
+        { status: 404 }
+      );
     }
 
     if (isActive) {
       await supabase
         .from("notarial_books")
         .update({ is_active: false })
-        .eq("branch_id", branch.id);
+        .neq("id", "00000000-0000-0000-0000-000000000000");
     }
 
     const { data: createdBook, error: insertErr } = await supabase
       .from("notarial_books")
       .insert({
-        branch_id: branch.id,
+        branch_id: primaryBranch.id,
         notary_name: notaryName,
         jurisdiction,
         appointment_date: appointmentDate,
@@ -122,14 +117,14 @@ export async function POST(request: NextRequest) {
     }
 
     await supabase.from("audit_logs").insert({
-      branch_id: branch.id,
+      branch_id: primaryBranch.id,
       session_id: auth.valid.session.id,
       action: "BOOK_CREATED",
       target_id: createdBook.id,
       old_data: null,
       new_data: {
-        branch_code: branch.branch_code,
-        branch_name: getBranchDisplayName(branch),
+        branch_code: primaryBranch.branch_code,
+        branch_name: "Shared (GenSan & Malungon)",
         ...createdBook,
       },
     });
@@ -222,7 +217,6 @@ export async function PATCH(request: NextRequest) {
       await supabase
         .from("notarial_books")
         .update({ is_active: false })
-        .eq("branch_id", existing.branch_id)
         .neq("id", existing.id);
     }
 
@@ -262,6 +256,111 @@ export async function PATCH(request: NextRequest) {
     console.error("PATCH /api/owner/books failed:", err);
     return NextResponse.json(
       { error: "Failed to update notarial book." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  try {
+    const auth = await requireApprovedOwnerApi();
+    if (auth.error) return auth.error;
+
+    let bookId = request.nextUrl.searchParams.get("id")?.trim() ?? "";
+    if (!bookId) {
+      const body = (await request.json().catch(() => null)) as {
+        bookId?: unknown;
+        id?: unknown;
+      } | null;
+      if (typeof body?.bookId === "string") {
+        bookId = body.bookId.trim();
+      } else if (typeof body?.id === "string") {
+        bookId = body.id.trim();
+      }
+    }
+
+    if (!bookId) {
+      return NextResponse.json(
+        { error: "bookId is required." },
+        { status: 400 }
+      );
+    }
+
+    const supabase = createAdminClient();
+    const { data: existing, error: fetchErr } = await supabase
+      .from("notarial_books")
+      .select("*")
+      .eq("id", bookId)
+      .maybeSingle();
+
+    if (fetchErr) throw new Error(fetchErr.message);
+    if (!existing) {
+      return NextResponse.json({ error: "Book not found." }, { status: 404 });
+    }
+
+    if (existing.is_active) {
+      return NextResponse.json(
+        {
+          error:
+            "Cannot delete an active book. Activate another book first before deleting this one.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const { count: entryCount, error: countErr } = await supabase
+      .from("notarial_entries")
+      .select("id", { count: "exact", head: true })
+      .eq("book_id", existing.id);
+
+    if (countErr) throw new Error(countErr.message);
+    if ((entryCount ?? 0) > 0) {
+      return NextResponse.json(
+        {
+          error: `Cannot delete Book ${existing.book_no}: it already contains ${entryCount} saved entry(ies).`,
+        },
+        { status: 409 }
+      );
+    }
+
+    await Promise.all([
+      supabase
+        .from("entry_number_locks")
+        .delete()
+        .eq("book_id", existing.id),
+      supabase
+        .from("book_page_reservations")
+        .delete()
+        .eq("book_id", existing.id),
+      supabase
+        .from("book_disabled_ranges")
+        .delete()
+        .eq("book_id", existing.id),
+    ]);
+
+    const { error: deleteErr } = await supabase
+      .from("notarial_books")
+      .delete()
+      .eq("id", existing.id);
+
+    if (deleteErr) throw new Error(deleteErr.message);
+
+    await supabase.from("audit_logs").insert({
+      branch_id: existing.branch_id,
+      session_id: auth.valid.session.id,
+      action: "BOOK_DELETED",
+      target_id: existing.id,
+      old_data: existing,
+      new_data: {
+        deleted_by: auth.valid.branch.branch_code,
+      },
+    });
+
+    return NextResponse.json({ deleted: true });
+  } catch (err) {
+    console.error("DELETE /api/owner/books failed:", err);
+    return NextResponse.json(
+      { error: "Failed to delete empty notarial book." },
       { status: 500 }
     );
   }

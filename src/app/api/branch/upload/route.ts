@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { canAccessBranchPortal, getValidSession } from "@/lib/auth/session";
-import { getActiveBranchBook } from "@/lib/branch/register";
+import { getSharedActiveBook } from "@/lib/branch/register";
 import { buildAuditAttachmentTarget } from "@/lib/storage/naming";
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { EntryAttachment } from "@/types/database";
@@ -57,10 +57,10 @@ export async function POST(request: Request) {
       );
     }
 
-    const activeBook = await getActiveBranchBook(valid.branch.id);
+    const activeBook = await getSharedActiveBook();
     if (!activeBook) {
       return NextResponse.json(
-        { error: "No active notarial book found for this branch." },
+        { error: "No active shared notarial book found." },
         { status: 400 }
       );
     }

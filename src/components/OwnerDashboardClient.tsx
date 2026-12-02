@@ -653,8 +653,14 @@ export default function OwnerDashboardClient({
   const totalLogsCount = dashboardData?.totalLogsCount ?? 0;
   const activeBooks = dashboardData?.activeBooks ?? [];
 
-  const gensanBook = activeBooks.find((b) => b.branch_code === "GENSAN");
-  const malungonBook = activeBooks.find((b) => b.branch_code === "MALUNGON");
+  const sharedActiveBook =
+    activeBooks.find((b) => b.branch_code === "GENSAN" && b.is_active) ??
+    activeBooks.find((b) => b.is_active) ??
+    activeBooks[0];
+  const gensanBook =
+    activeBooks.find((b) => b.branch_code === "GENSAN") ?? sharedActiveBook;
+  const malungonBook =
+    sharedActiveBook ?? activeBooks.find((b) => b.branch_code === "MALUNGON");
 
   // Strictly cap every dashboard card feed/list to at most 5 items.
   const visibleEntries = recentEntries.slice(0, 5);

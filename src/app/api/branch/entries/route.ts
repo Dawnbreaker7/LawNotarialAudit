@@ -8,9 +8,10 @@ import {
 } from "@/lib/auth/session";
 import {
   findDisabledRangeForEntry,
+  formatBranchLockHolderName,
   formatDisabledRangeErrorMessage,
-  getActiveBranchBook,
   getPageForEntry,
+  getSharedActiveBook,
   getUsedEntryNumbersForBook,
   MAX_ENTRY_NUMBER,
   MAX_PAGE_NO,
@@ -56,10 +57,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
-    const activeBook = await getActiveBranchBook(valid.branch.id);
+    const activeBook = await getSharedActiveBook();
     if (!activeBook) {
       return NextResponse.json(
-        { error: "No active notarial book is configured for this branch." },
+        { error: "No active shared notarial book is configured." },
         { status: 400 }
       );
     }
@@ -161,13 +162,17 @@ export async function POST(request: NextRequest) {
           ? body.lockToken.trim()
           : valid.session.id;
 
-    const { usedEntryNumbers, disabledRanges, nextAvailableEntryNumber } =
-      await getUsedEntryNumbersForBook(
-        valid.branch.id,
-        activeBook.id,
-        lockToken,
-        valid.branch_user_id ?? null
-      );
+    const {
+      usedEntryNumbers,
+      disabledRanges,
+      pageReservations,
+      nextAvailableEntryNumber,
+    } = await getUsedEntryNumbersForBook(
+      activeBook.id,
+      lockToken,
+      valid.branch_user_id ?? null,
+      valid.branch.id
+    );
     const usedSet = new Set(usedEntryNumbers);
 
     let entryNumber: number;
@@ -205,7 +210,7 @@ export async function POST(request: NextRequest) {
     if (usedSet.has(entryNumber)) {
       return NextResponse.json(
         {
-          error: `Entry No. ${entryNumber} is already used by ${branchDisplayName}.`,
+          error: `Entry No. ${entryNumber} is already used in Book ${activeBook.book_no}.`,
           nextAvailableEntryNumber,
         },
         { status: 409 }
@@ -218,6 +223,36 @@ export async function POST(request: NextRequest) {
         {
           error: formatDisabledRangeErrorMessage(entryNumber, disabledMatch),
           reason: "disabled_by_owner",
+          nextAvailableEntryNumber,
+        },
+        { status: 423 }
+      );
+    }
+
+    const reservedPageNo = getPageForEntry(entryNumber);
+    const pageReservation = pageReservations.find(
+      (resv) => resv.page_no === reservedPageNo
+    );
+    if (!pageReservation) {
+      return NextResponse.json(
+        {
+          error: `Page ${reservedPageNo} must be confirmed and reserved for ${branchDisplayName} before saving Entry #${entryNumber}.`,
+          reason: "page_confirmation_required",
+          pageNo: reservedPageNo,
+          pageReservations,
+          nextAvailableEntryNumber,
+        },
+        { status: 423 }
+      );
+    }
+    if (!pageReservation.is_own_branch) {
+      return NextResponse.json(
+        {
+          error: `Cannot save: Page ${reservedPageNo} is reserved exclusively for ${pageReservation.branch_name}.`,
+          reason: "page_reserved_by_other_branch",
+          pageNo: reservedPageNo,
+          owner_branch_name: pageReservation.branch_name,
+          pageReservations,
           nextAvailableEntryNumber,
         },
         { status: 423 }
@@ -341,8 +376,7 @@ export async function POST(request: NextRequest) {
 
     // Verify or acquire the live entry_number_lock before persisting the record.
     const lockUserId = valid.branch_user_id ?? null;
-    const lockUserName =
-      valid.staff_name || branchDisplayName || "Branch Staff";
+    const lockUserName = formatBranchLockHolderName(valid);
     const { data: lockRpcResult, error: lockAcquireError } = await supabase.rpc(
       "acquire_entry_lock",
       {
@@ -507,13 +541,14 @@ export async function POST(request: NextRequest) {
     if (insertError || !createdEntry) {
       if (insertError?.code === "23505") {
         const latest = await getUsedEntryNumbersForBook(
-          valid.branch.id,
           activeBook.id,
-          lockToken
+          lockToken,
+          valid.branch_user_id ?? null,
+          valid.branch.id
         );
         return NextResponse.json(
           {
-            error: `Entry No. ${entryNumber} is already used by ${branchDisplayName}.`,
+            error: `Entry No. ${entryNumber} is already used in Book ${activeBook.book_no}.`,
             nextAvailableEntryNumber: latest.nextAvailableEntryNumber,
           },
           { status: 409 }
@@ -553,6 +588,8 @@ export async function POST(request: NextRequest) {
       attachments: Array.isArray(createdEntry.attachments)
         ? (createdEntry.attachments as EntryAttachment[])
         : [],
+      branch_code: valid.branch.branch_code,
+      branch_name: branchDisplayName,
     };
 
     const nextBookPageNo = Math.max(
