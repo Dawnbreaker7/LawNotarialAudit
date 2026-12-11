@@ -27,6 +27,8 @@ export async function GET(request: NextRequest) {
         ? undefined
         : (sp.get("branch_code") ?? undefined),
       scopedBranchId,
+      date_from: sp.get("date_from") ?? undefined,
+      date_to: sp.get("date_to") ?? undefined,
     });
 
     return NextResponse.json({ logs });

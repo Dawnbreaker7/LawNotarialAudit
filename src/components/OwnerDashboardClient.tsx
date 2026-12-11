@@ -31,6 +31,7 @@ import {
   getManilaPeriodDateRange,
   type DashboardPeriod,
 } from "@/lib/owner/periods";
+import { MANILA_TIMEZONE } from "@/lib/date/manila";
 import type {
   OperatingBranchCode,
   PaymentType,
@@ -83,6 +84,7 @@ const PHP_FORMATTER = new Intl.NumberFormat("en-PH", {
 });
 
 const DATE_TIME_FORMATTER = new Intl.DateTimeFormat("en-PH", {
+  timeZone: MANILA_TIMEZONE,
   month: "short",
   day: "numeric",
   hour: "numeric",

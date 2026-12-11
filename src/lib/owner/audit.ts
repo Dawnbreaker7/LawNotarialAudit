@@ -1,5 +1,6 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getBranchDisplayName } from "@/lib/auth/session";
+import { getManilaDayBounds } from "@/lib/date/manila";
 import { getManilaBoundaries } from "@/lib/owner/periods";
 import type {
   AuditAction,
@@ -365,16 +366,16 @@ export async function queryOwnerAuditData(
   }
 
   if (filters.date_from) {
-    const fromIso = new Date(`${filters.date_from}T00:00:00+08:00`);
-    if (!Number.isNaN(fromIso.getTime())) {
-      query = query.gte("notarized_at", fromIso.toISOString());
+    const bounds = getManilaDayBounds(filters.date_from);
+    if (bounds) {
+      query = query.gte("notarized_at", bounds.startIso);
     }
   }
 
   if (filters.date_to) {
-    const toIso = new Date(`${filters.date_to}T23:59:59.999+08:00`);
-    if (!Number.isNaN(toIso.getTime())) {
-      query = query.lte("notarized_at", toIso.toISOString());
+    const bounds = getManilaDayBounds(filters.date_to);
+    if (bounds) {
+      query = query.lte("notarized_at", bounds.endIso);
     }
   }
 
@@ -552,6 +553,8 @@ export async function queryOwnerLogs(options?: {
   action?: string;
   branch_code?: string;
   scopedBranchId?: string | null;
+  date_from?: string;
+  date_to?: string;
 }): Promise<EnrichedAuditLog[]> {
   const supabase = createAdminClient();
   const limit = Math.min(Math.max(options?.limit ?? 100, 1), 100);
@@ -624,6 +627,18 @@ export async function queryOwnerLogs(options?: {
     const bId = branchIdByCode.get(options.branch_code.toUpperCase());
     if (bId) {
       query = query.eq("branch_id", bId);
+    }
+  }
+  if (options?.date_from) {
+    const bounds = getManilaDayBounds(options.date_from);
+    if (bounds) {
+      query = query.gte("created_at", bounds.startIso);
+    }
+  }
+  if (options?.date_to) {
+    const bounds = getManilaDayBounds(options.date_to);
+    if (bounds) {
+      query = query.lte("created_at", bounds.endIso);
     }
   }
 

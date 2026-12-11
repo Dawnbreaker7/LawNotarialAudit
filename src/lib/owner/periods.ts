@@ -1,4 +1,4 @@
-export type DashboardPeriod = "today" | "week" | "month" | "all";
+export type DashboardPeriod = "today" | "yesterday" | "week" | "month" | "all";
 
 const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
 
@@ -8,6 +8,7 @@ export function normalizeDashboardPeriod(
   const normalized = raw?.trim().toLowerCase();
   if (
     normalized === "today" ||
+    normalized === "yesterday" ||
     normalized === "week" ||
     normalized === "month" ||
     normalized === "all"
@@ -82,6 +83,19 @@ export function getManilaPeriodDateRange(
       date_from: todayYmd,
       date_to: todayYmd,
       subtitle: formatReadableDateFromYmd(todayYmd),
+    };
+  }
+
+  if (period === "yesterday") {
+    const yesterdayYmd = formatYmdFromManilaMs(
+      todayStartMs + MANILA_OFFSET_MS - 86_400_000
+    );
+    return {
+      period: "yesterday",
+      title: "Yesterday — Collection & Entry Summary",
+      date_from: yesterdayYmd,
+      date_to: yesterdayYmd,
+      subtitle: formatReadableDateFromYmd(yesterdayYmd),
     };
   }
 

@@ -49,6 +49,13 @@ import type {
   OwnerAuditResult,
 } from "@/lib/owner/audit";
 import type { PaymentType } from "@/types/database";
+import {
+  MANILA_TIMEZONE,
+  formatManilaDateTimeInputValue,
+  getManilaDateKey,
+  getManilaTodayAndYesterdayKeys,
+  parseManilaTimestampToIso,
+} from "@/lib/date/manila";
 
 const NOTARIAL_ACT_TYPES = [
   "Acknowledgment",
@@ -153,6 +160,7 @@ const AUDIT_PHP_FORMATTER = new Intl.NumberFormat("en-PH", {
 });
 
 const AUDIT_DATETIME_FORMATTER = new Intl.DateTimeFormat("en-PH", {
+  timeZone: MANILA_TIMEZONE,
   year: "numeric",
   month: "short",
   day: "numeric",
@@ -166,18 +174,13 @@ function formatPhp(amount: number): string {
 }
 
 function formatDateTime(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return AUDIT_DATETIME_FORMATTER.format(parsed);
+  const normalized = parseManilaTimestampToIso(iso);
+  if (!normalized) return iso;
+  return AUDIT_DATETIME_FORMATTER.format(new Date(normalized));
 }
 
 function toLocalDateTimeInputValue(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
-    date.getDate()
-  )}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatManilaDateTimeInputValue(iso);
 }
 
 function formatDiffValue(key: string, val: unknown): string {
@@ -538,6 +541,19 @@ export default function OwnerAuditClient({
     void applyFilters({ page: 1 });
   }
 
+  function handleQuickDatePreset(targetDateKey: string) {
+    const isAlreadySelected =
+      dateFrom === targetDateKey && dateTo === targetDateKey;
+    const nextDate = isAlreadySelected ? "" : targetDateKey;
+    setDateFrom(nextDate);
+    setDateTo(nextDate);
+    void applyFilters({
+      date_from: nextDate,
+      date_to: nextDate,
+      page: 1,
+    });
+  }
+
   function handleClearFilters() {
     const resetBranch = isReadOnly ? effectiveInitialBranch : "ALL";
     setBranchCode(resetBranch);
@@ -694,6 +710,14 @@ export default function OwnerAuditClient({
       return;
     }
 
+    const normalizedEditNotarizedAt = parseManilaTimestampToIso(
+      editModal.notarized_at
+    );
+    if (!normalizedEditNotarizedAt) {
+      setEditError("Valid Date & Time of Notarization is required.");
+      return;
+    }
+
     setEditSaving(true);
     setEditError(null);
 
@@ -708,7 +732,7 @@ export default function OwnerAuditClient({
           parties: editModal.parties.trim(),
           secondary_parties: editModal.secondary_parties.trim() || null,
           competent_evidence_id: editModal.competent_evidence_id.trim(),
-          notarized_at: new Date(editModal.notarized_at).toISOString(),
+          notarized_at: normalizedEditNotarizedAt,
           notarial_act_type: editModal.notarial_act_type,
           amount_paid: Number(editModal.amount_paid),
           payment_type: editModal.payment_type,
@@ -864,12 +888,19 @@ export default function OwnerAuditClient({
       const workbook = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(workbook, worksheet, "Master Audit");
 
-      const todayStr = new Date().toISOString().slice(0, 10);
+      const todayStr = getManilaDateKey(new Date());
       XLSX.writeFile(workbook, `Notarial-Master-Audit-${todayStr}.xlsx`);
     } finally {
       setExportingExcel(false);
     }
   }
+
+  const { today: manilaTodayKey, yesterday: manilaYesterdayKey } =
+    getManilaTodayAndYesterdayKeys();
+  const isTodayPresetActive =
+    dateFrom === manilaTodayKey && dateTo === manilaTodayKey;
+  const isYesterdayPresetActive =
+    dateFrom === manilaYesterdayKey && dateTo === manilaYesterdayKey;
 
   const printQuery = new URLSearchParams();
   if (branchCode === "GENSAN" || branchCode === "MALUNGON") {
@@ -1069,6 +1100,30 @@ export default function OwnerAuditClient({
                 />
               </div>
               <div className="grid grid-cols-2 gap-2 sm:flex">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickDatePreset(manilaTodayKey)}
+                  className={`min-h-[44px] rounded-lg border px-3 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                    isTodayPresetActive
+                      ? "border-[#1B2A4A] bg-[#1B2A4A] text-white"
+                      : "border-[#D8D0C0] bg-white text-[#1B2A4A] hover:bg-[#FAF7F1]"
+                  }`}
+                >
+                  {isTodayPresetActive ? "Today ✓" : "Today"}
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickDatePreset(manilaYesterdayKey)}
+                  className={`min-h-[44px] rounded-lg border px-3 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                    isYesterdayPresetActive
+                      ? "border-[#1B2A4A] bg-[#1B2A4A] text-white"
+                      : "border-[#D8D0C0] bg-white text-[#1B2A4A] hover:bg-[#FAF7F1]"
+                  }`}
+                >
+                  {isYesterdayPresetActive ? "Yesterday ✓" : "Yesterday"}
+                </button>
                 <button
                   type="submit"
                   disabled={loading}

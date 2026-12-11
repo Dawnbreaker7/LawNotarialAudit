@@ -17,6 +17,10 @@ import {
 } from "lucide-react";
 import type { BranchRegisterSnapshot } from "@/lib/branch/register";
 import { buildAuditAttachmentTarget } from "@/lib/storage/naming";
+import {
+  MANILA_TIMEZONE,
+  parseManilaTimestampToIso,
+} from "@/lib/date/manila";
 import type { NotarialEntry, PaymentType } from "@/types/database";
 
 export const ENTRIES_PER_PAGE = 5;
@@ -92,6 +96,7 @@ const PHP_FORMATTER = new Intl.NumberFormat("en-PH", {
 });
 
 const DATE_TIME_FORMATTER = new Intl.DateTimeFormat("en-PH", {
+  timeZone: MANILA_TIMEZONE,
   year: "numeric",
   month: "short",
   day: "numeric",
@@ -105,9 +110,9 @@ export function formatPhpAmount(amount: number): string {
 }
 
 export function formatEntryDateTime(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return DATE_TIME_FORMATTER.format(parsed);
+  const normalized = parseManilaTimestampToIso(iso);
+  if (!normalized) return iso;
+  return DATE_TIME_FORMATTER.format(new Date(normalized));
 }
 
 export function formatAttachmentSize(bytes: number): string {

@@ -18,6 +18,7 @@ import {
   MIN_PAGE_NO,
 } from "@/lib/branch/register";
 import { buildAuditAttachmentTarget } from "@/lib/storage/naming";
+import { parseManilaTimestampToIso } from "@/lib/date/manila";
 import type {
   EntryAttachment,
   PaymentType,
@@ -138,8 +139,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const parsedDate = new Date(notarizedAtRaw);
-    if (Number.isNaN(parsedDate.getTime())) {
+    const notarizedAtIso = parseManilaTimestampToIso(notarizedAtRaw);
+    if (!notarizedAtIso) {
       return NextResponse.json(
         { error: "Invalid notarization date and time." },
         { status: 400 }
@@ -483,7 +484,7 @@ export async function POST(request: NextRequest) {
         parties,
         secondary_parties: secondaryParties,
         competent_evidence_id: competentEvidenceId,
-        notarized_at: parsedDate.toISOString(),
+        notarized_at: notarizedAtIso,
         notarial_act_type: notarialActType,
         fee_amount: 0,
         amount_paid: amountPaid,

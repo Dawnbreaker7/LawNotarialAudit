@@ -8,6 +8,7 @@ import {
   MAX_PAGE_NO,
   MIN_PAGE_NO,
 } from "@/lib/branch/register";
+import { parseManilaTimestampToIso } from "@/lib/date/manila";
 import type {
   EntryAttachment,
   PaymentType,
@@ -166,9 +167,9 @@ export async function PATCH(
 
     const notarizedAtIso =
       typeof body.notarized_at === "string" && body.notarized_at.trim() !== ""
-        ? new Date(body.notarized_at).toISOString()
+        ? parseManilaTimestampToIso(body.notarized_at)
         : existing.notarized_at;
-    if (Number.isNaN(new Date(notarizedAtIso).getTime())) {
+    if (!notarizedAtIso) {
       return NextResponse.json(
         { error: "Invalid notarization date and time." },
         { status: 400 }

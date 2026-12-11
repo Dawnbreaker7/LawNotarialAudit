@@ -2,15 +2,17 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { NotarialBook, NotarialEntry } from "@/types/database";
+import { MANILA_TIMEZONE, parseManilaTimestampToIso } from "@/lib/date/manila";
 
 export const PRINT_SHEET_WIDTH = 1150;
 export const ENTRIES_PER_PAGE = 5;
 
 function formatDateOnly(isoOrDate: string | null): string | null {
   if (!isoOrDate) return null;
-  const parsed = new Date(isoOrDate);
-  if (Number.isNaN(parsed.getTime())) return isoOrDate;
-  return parsed.toLocaleDateString("en-PH", {
+  const iso = parseManilaTimestampToIso(isoOrDate);
+  if (!iso) return isoOrDate;
+  return new Date(iso).toLocaleDateString("en-PH", {
+    timeZone: MANILA_TIMEZONE,
     year: "numeric",
     month: "long",
     day: "numeric",
@@ -18,9 +20,10 @@ function formatDateOnly(isoOrDate: string | null): string | null {
 }
 
 function formatDateTime(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString("en-PH", {
+  const normalized = parseManilaTimestampToIso(iso);
+  if (!normalized) return iso;
+  return new Date(normalized).toLocaleString("en-PH", {
+    timeZone: MANILA_TIMEZONE,
     year: "numeric",
     month: "short",
     day: "numeric",

@@ -41,6 +41,12 @@ import {
   extractPrimaryPersonName,
   splitFilenameAndExtension,
 } from "@/lib/storage/naming";
+import {
+  MANILA_TIMEZONE,
+  formatManilaDateTimeInputValue,
+  getManilaDateKey,
+  parseManilaTimestampToIso,
+} from "@/lib/date/manila";
 import type {
   EntryAttachment,
   NotarialEntry,
@@ -73,10 +79,7 @@ type SummaryScope = "page" | "book";
 type StatusFilter = "ALL" | ReviewStatus;
 
 function toLocalDateTimeInputValue(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
-    date.getDate()
-  )}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatManilaDateTimeInputValue(date);
 }
 
 const PHP_FORMATTER = new Intl.NumberFormat("en-PH", {
@@ -86,12 +89,14 @@ const PHP_FORMATTER = new Intl.NumberFormat("en-PH", {
 });
 
 const DATE_ONLY_FORMATTER = new Intl.DateTimeFormat("en-PH", {
+  timeZone: MANILA_TIMEZONE,
   year: "numeric",
   month: "long",
   day: "numeric",
 });
 
 const DATE_TIME_FORMATTER = new Intl.DateTimeFormat("en-PH", {
+  timeZone: MANILA_TIMEZONE,
   year: "numeric",
   month: "short",
   day: "numeric",
@@ -106,29 +111,23 @@ function formatPhp(amount: number): string {
 
 function formatDateOnly(isoOrDate: string | null): string {
   if (!isoOrDate) return "Not specified";
-  const parsed = new Date(isoOrDate);
-  if (Number.isNaN(parsed.getTime())) return isoOrDate;
-  return DATE_ONLY_FORMATTER.format(parsed);
+  const normalized = parseManilaTimestampToIso(isoOrDate);
+  if (!normalized) return isoOrDate;
+  return DATE_ONLY_FORMATTER.format(new Date(normalized));
 }
 
 function formatDateTime(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return DATE_TIME_FORMATTER.format(parsed);
+  const normalized = parseManilaTimestampToIso(iso);
+  if (!normalized) return iso;
+  return DATE_TIME_FORMATTER.format(new Date(normalized));
 }
 
 function toLocalDateFilterKey(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(
-    parsed.getDate()
-  )}`;
+  return getManilaDateKey(iso);
 }
 
 function getManilaTodayDateKey(): string {
-  const manilaMs = Date.now() + 8 * 60 * 60 * 1000;
-  return new Date(manilaMs).toISOString().slice(0, 10);
+  return getManilaDateKey(new Date());
 }
 
 function createBlankForm(nextEntryNumber: number | null): EntryFormState {
@@ -1187,7 +1186,7 @@ export default function BranchRegisterClient({
 
     if (
       !form.notarized_at.trim() ||
-      Number.isNaN(new Date(form.notarized_at).getTime())
+      !parseManilaTimestampToIso(form.notarized_at)
     ) {
       setFormError("Valid Date & Time of Notarization is required.");
       return;
@@ -1223,6 +1222,12 @@ export default function BranchRegisterClient({
         entry_number: String(overrideEntryNumber),
         page_no: String(targetPageNumber),
       }));
+    }
+
+    const normalizedNotarizedAt = parseManilaTimestampToIso(form.notarized_at);
+    if (!normalizedNotarizedAt) {
+      setSubmitError("Valid Date & Time of Notarization is required.");
+      return;
     }
 
     setSubmitting(true);
@@ -1284,7 +1289,7 @@ export default function BranchRegisterClient({
           parties: form.parties.trim(),
           secondary_parties: form.secondary_parties.trim(),
           competent_evidence_id: form.competent_evidence_id.trim(),
-          notarized_at: new Date(form.notarized_at).toISOString(),
+          notarized_at: normalizedNotarizedAt,
           notarial_act_type: form.notarial_act_type,
           amount_paid: Number(form.amount_paid),
           payment_type: form.payment_type,
